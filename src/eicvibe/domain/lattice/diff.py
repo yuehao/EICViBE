@@ -11,6 +11,7 @@ from enum import Enum, StrEnum
 from typing import Any
 
 from .elements import ElementDefinition
+from .ids import derived_id
 from .parameters import GROUP_TYPES, TrackingP
 
 
@@ -206,7 +207,28 @@ def adopt_ids(new, old, renamed: Mapping[tuple[str, str], str] | None = None):
                 ids[o.element] = match.element  # its element, renamed with it
     old_components = {c.name: c.id for c in old.shared_components}
     ids |= {c.id: old_components[c.name] for c in new.shared_components if c.name in old_components}
+    # A new entity whose id the old revision used for something else (fresh ids that follow the
+    # order entities were made in, after an insertion) gets another, or it would take that
+    # entity's identity, and its devices with it.
+    used = _ids_of(old) | set(ids.values())
+    for entity in _ids_of(new) - ids.keys():
+        if entity in used:
+            prefix, n = entity.split("_", 1)[0], 0
+            while (fresh := derived_id(prefix, entity, "renewed", str(n))) in used:
+                n += 1
+            ids[entity] = fresh
+            used.add(fresh)
     return Lattice.from_dict(_replace_ids(new.to_dict(), ids))
+
+
+def _ids_of(lattice) -> set[str]:
+    """Ids of every element, branch, occurrence and shared component."""
+    return (
+        {e.id for e in lattice.elements}
+        | {b.id for b in lattice.branches}
+        | {o.id for b in lattice.branches for o in b.occurrences}
+        | {c.id for c in lattice.shared_components}
+    )
 
 
 def _replace_ids(value: Any, ids: Mapping[str, str]) -> Any:

@@ -1264,9 +1264,10 @@ export interface components {
         BeamRequest: {
             /**
              * Action
+             * @description kick: a pinger; inject: a bunch (an accumulator's on its injection pulses, added to the stored one); extract: the stored bunch out on the extraction pulses; ramp: a synchrotron's ramp
              * @enum {string}
              */
-            action: "kick" | "inject" | "ramp";
+            action: "kick" | "inject" | "extract" | "ramp";
             /**
              * Reason
              * @default
@@ -2101,6 +2102,13 @@ export interface components {
             error: string | null;
             /** Fidelity */
             fidelity: string;
+            /**
+             * Firing
+             * @description A running ring's programs fired and waiting: the program and the turn of its event
+             */
+            firing?: {
+                [key: string]: unknown;
+            }[] | null;
             /** Id */
             id: string;
             /**
@@ -2123,6 +2131,11 @@ export interface components {
              * @description Its run's turn (ring) or shot (route) now
              */
             position: number | null;
+            /**
+             * Pulses
+             * @description The ring's pulse programs (ADR 0019): injection (its injections come down the lines before it and add to the stored bunch) and extraction; null without pulsed kickers
+             */
+            pulses?: string[] | null;
             /**
              * Ramp
              * @description The ring's ramp profile, which a ramp command runs (ADR 0013)

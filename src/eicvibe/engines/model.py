@@ -30,6 +30,7 @@ from eicvibe.domain.lattice import (
     has_fields,
     route_problems,
 )
+from eicvibe.geometry.floor import IDENTITY, Frame, element_motion
 
 from .contracts import (
     BeamTrack,
@@ -255,7 +256,8 @@ def machine_optics(
 
     A ring uses its periodic solution. A line starts from its own initial
     conditions, or else from the optics at the fork that leads to its start
-    in a branch computed before it. A line with neither is reported missing
+    in a branch computed before it, on its own axis past the patches it starts
+    with (:func:`entry_orbit`). A line with neither is reported missing
     from the result rather than given invented optics.
 
     With ``notes``, it receives for every branch how its optics were started,
@@ -326,15 +328,55 @@ def _lands_at_start(edge) -> bool:
 def _from_fork(
     lattice: Lattice, branch: str, results: Mapping[str, OpticsResult]
 ) -> tuple[TwissInit | None, str]:
-    """The optics at a fork into this branch's start, from a branch already computed, and its name."""
+    """The optics at a fork into this branch's start, from a branch already computed, and its name.
+
+    The orbit is moved onto the line's design orbit past the patches it starts with
+    (:func:`entry_orbit`): where the extraction puts the beam."""
     for edge in lattice.forks_into(branch):
         if _lands_at_start(edge) and edge.from_branch in results:
             name = lattice.placement(edge.id).name
             # A fork is thin: its exit is where it is.
-            return results[edge.from_branch].at(
-                edge.id
-            ), f"fork {name} in {lattice.branch(edge.from_branch).name}"
+            there = results[edge.from_branch].at(edge.id)
+            return (
+                shifted(there, entry_orbit(lattice, branch, edge.to_occurrence)),
+                f"fork {name} in {lattice.branch(edge.from_branch).name}",
+            )
     return None, ""
+
+
+def entry_orbit(lattice: Lattice, branch: str, at: str | None = None) -> dict[str, float]:
+    """The orbit (x, px, y, py) at ``at`` (the branch's start when None) that the patches a line
+    starts with there turn into its design orbit; zero where it starts without patches.
+
+    A line leaving a ring is laid out from the ring's orbit by patches at its start: the
+    extracted beam crosses the septum off the stored orbit, and off its slope (the EIN's ETL,
+    36.2 mm and 1.75 mrad; the RTE, 15 mm and 3.1 mrad). The ring's extraction kickers put the
+    beam there, so a line's optics start on its own axis past the patches. The beam's own
+    trajectory, with whatever the kickers are set to, is what tracking shows (ADR 0007).
+    """
+    placements = lattice.layout(branch).placements
+    k = 0 if at is None else next(i for i, p in enumerate(placements) if p.id == at)
+    frame = Frame()
+    for placed in placements[k:]:
+        if placed.length != 0.0:
+            break
+        motion = element_motion(placed.element)
+        if placed.kind is not ElementKind.PATCH and motion != ((0.0, 0.0, 0.0), IDENTITY):
+            break
+        frame = frame.then(*motion)
+    if frame == Frame():
+        return {"x": 0.0, "px": 0.0, "y": 0.0, "py": 0.0}
+    # The design orbit past the patches is the exit frame's axis: where that straight line
+    # crosses the entrance plane, and its direction there.
+    (x, y, z), axis = frame.r, (frame.w[0][2], frame.w[1][2], frame.w[2][2])
+    return {"x": x - z * axis[0] / axis[2], "px": axis[0], "y": y - z * axis[1] / axis[2], "py": axis[1]}
+
+
+def shifted(optics: TwissInit, orbit: Mapping[str, float]) -> TwissInit:
+    """``optics`` with ``orbit`` added to its orbit."""
+    if not any(orbit.values()):
+        return optics
+    return TwissInit(**(optics.model_dump() | {k: getattr(optics, k) + v for k, v in orbit.items()}))
 
 
 def route_start(
@@ -387,7 +429,9 @@ def route_optics(
     Leaving a ring it is accelerated in (``accelerated``), the optics go on unchanged at the next
     branch's momentum: the ring's magnets ramp with the beam.
     Each segment starts on its branch's design orbit: an offset where a fork lands (an
-    injection's) is the beam's trajectory, which tracking shows, not part of the optics. A
+    injection's) is the beam's trajectory, which tracking shows, not part of the optics; a line
+    that starts with patches (an extraction line laid out off the ring's orbit) starts on its
+    axis past them (:func:`entry_orbit`). A
     route whose reference momentum changes at a join is refused, unless it leaves a ring it is
     accelerated in. Positions
     ``s`` are along the route; ``branch`` is ``route:<name>``.
@@ -402,13 +446,15 @@ def route_optics(
     parts: list[tuple[Segment, OpticsResult]] = []
     try:
         current = start
-        for segment in route.segments:
+        for k, segment in enumerate(route.segments):
             if segment.branch not in sessions:
                 sessions[segment.branch] = engine.open(lattice, segment.branch, options, values)
             if segment.branch in route.stored:  # the stored beam: the ring's own optics
                 if segment.branch not in periodic:
                     periodic[segment.branch] = sessions[segment.branch].optics(OpticsRequest(options=options))
                 current = _entrance(lattice, periodic[segment.branch], segment)
+            elif k > 0:  # on the line's design orbit past the patches it starts with (an extraction's)
+                current = shifted(current, entry_orbit(lattice, segment.branch, segment.start))
             request = OpticsRequest(
                 options=options, initial=current, start=segment.start, end=segment.end, inside=inside
             )

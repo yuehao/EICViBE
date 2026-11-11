@@ -9,7 +9,10 @@ source move them:
 - a **program** (a synchrotron's ramp, ADR 0013): the reference momentum and some settings (its RF's
   voltage and phase) as values turn by turn; while it runs it owns its settings, and a change of one
   goes on underneath and applies when the program ends;
-- **noise**: the power supplies' fluctuations about whatever their settings are (ADR 0011).
+- **noise**: the power supplies' fluctuations about whatever their settings are (ADR 0011);
+- **pulses**: a pulsed kicker's program fired for an injection or an extraction (ADR 0019), its
+  pulse on each turn it reaches the bunch, on top of the kicker's own setting. A firing stays until a
+  turn after its last pulse has gone to the engine, so the engine is left at the kicker's setting.
 
 :class:`Schedule` keeps them and answers what a run asks: a setting's value at a turn, and over an
 engine call's turns the reference momentum and the settings that move, as the engines' ``Ramp``s. It is
@@ -24,6 +27,7 @@ import numpy as np
 from eicvibe.engines.contracts import Ramp
 
 from .errors import Fluctuations
+from .pulses import Firing
 
 type Key = tuple[str, str]
 """A setting: (occurrence id, parameter)."""
@@ -84,6 +88,7 @@ class Schedule:
     noise: Fluctuations | None = None
     changes: list[Change] = field(default_factory=list)
     program: Program | None = None
+    pulses: list[Firing] = field(default_factory=list)
 
     def change(self, turn: int, values: Mapping[Key, float], turns: int) -> bool:
         """Settings changed at ``turn``, ramping in over ``turns`` turns (a newer change of a setting takes
@@ -118,7 +123,7 @@ class Schedule:
     def window(self, first: int, turns: int) -> tuple[np.ndarray | None, list[Ramp]]:
         """Over turns ``[first, first + turns)``: the reference momentum (None: fixed) and the settings that
         move, as the engine takes them: the changes ramping in (not those a program owns), the supplies'
-        noise about them, and the program's settings, last."""
+        noise about them, the program's settings, and last the pulses on the kickers' settings."""
         owned = self.program.keys if self.program is not None else frozenset()
         span = np.arange(first, first + turns)
         ramps = []
@@ -147,7 +152,33 @@ class Schedule:
             momentum, values = self.program.values(span)
             # Each setting through its values turn by turn: a ramp from 0 to 1 whose fraction is the value.
             ramps += [Ramp({key: 0.0}, {key: 1.0}, v) for key, v in values.items()]
+        # The pulses, on the turns they reach the bunch, and the turn after their last (the kicker's own
+        # setting again, which the engine is left at).
+        firing = [f for f in self.pulses if f.first <= span[-1] and f.last + 1 >= first]
+        pulsed = sorted({key for f in firing for key in f.keys})
+        if pulsed:  # a pulsed kicker moves by its pulse alone: its own setting is in the pulse's values
+            for ramp in ramps:
+                for key in pulsed:
+                    ramp.start.pop(key, None)
+                    ramp.end.pop(key, None)
+            ramps = [r for r in ramps if r.start]
+        for key in pulsed:
+            pulse = sum(f.on(span)[key] for f in firing if key in f.keys)
+            values = [
+                self.to_engine({key: self.value(key, int(n)) + float(p)})[key]
+                for n, p in zip(span, pulse, strict=True)
+            ]
+            ramps.append(Ramp({key: 0.0}, {key: 1.0}, np.array(values)))
         return momentum, ramps
+
+    def at(self, turn: int) -> tuple[float | None, dict[Key, float]]:
+        """Turn ``turn``'s reference momentum (None: fixed) and the values of the settings that move
+        then, as the engine takes them: what :meth:`window` gives for that one turn."""
+        momentum, ramps = self.window(turn, 1)
+        values: dict[Key, float] = {}
+        for ramp in ramps:
+            values.update(ramp.at(0))
+        return (None if momentum is None else float(momentum[0])), values
 
     def advance(self, turn: int) -> None:
         """After the turns up to ``turn``: the run's values where the changes are; finished changes done."""
@@ -155,6 +186,7 @@ class Schedule:
             self.values.update({key: self.value(key, turn) for key in active.start})
             if active.done(turn):
                 self.changes.remove(active)
+        self.pulses = [f for f in self.pulses if f.last + 1 >= turn]
 
     def end_program(self) -> frozenset[Key]:
         """The program ends: its settings are the run's again (those changed meanwhile, as changed). The

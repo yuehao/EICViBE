@@ -8,17 +8,19 @@ import numpy as np
 import pytest
 
 from eicvibe.importers.rcs_database import read_rcs_ramp
-from eicvibe.machines.ein import RCS_DATABASE, add_ein_ramp
 from eicvibe.store import read_ramps, write_machine
+from eicvibe.store.cli import main
 from tests.domain.machine.test_ramps import ring
 
 FOLDER = Path(os.environ.get("EICVIBE_EIN_FOLDER", "/Users/haoyue/Research/EIC/virtual_accelerator/EIN"))
-pytestmark = pytest.mark.skipif(not (FOLDER / RCS_DATABASE).is_file(), reason="no RCS parameter database")
+DATABASE = "einlattices/03_RCS Parameter Database.xlsx"
+SHEETS = {"energy_sheet": "9GeV Lat", "rf_sheet": "RF Ramp 9GeV Lat"}  # the 40-cell ring's (EIN import.yaml)
+pytestmark = pytest.mark.skipif(not (FOLDER / DATABASE).is_file(), reason="no RCS parameter database")
 
 
 @pytest.fixture(scope="module")
 def ramp():
-    return read_rcs_ramp(FOLDER / RCS_DATABASE)
+    return read_rcs_ramp(FOLDER / DATABASE, **SHEETS, branch="rcs", name="rcs")
 
 
 def test_the_9gev_ramp_is_the_sheets_waveform_and_rf_table(ramp):
@@ -47,14 +49,22 @@ def test_the_9gev_ramp_is_the_sheets_waveform_and_rf_table(ramp):
 
 def test_another_sheet_must_be_there(ramp):
     with pytest.raises(ValueError, match="no sheet 'RF Ramp 7GeV'"):
-        read_rcs_ramp(FOLDER / RCS_DATABASE, rf_sheet="RF Ramp 7GeV")
+        read_rcs_ramp(FOLDER / DATABASE, **(SHEETS | {"rf_sheet": "RF Ramp 7GeV"}), branch="rcs", name="rcs")
 
 
 def test_the_ramp_joins_a_machine_folder_and_nothing_else_changes(tmp_path, ramp):
+    """``eicvibe import FOLDER --ramps``, by the folder's recipe."""
     folder = tmp_path / "machine"
     write_machine(folder, ring())
+    (folder / "import.yaml").write_text(
+        f"format: eicvibe-import 1\nname: ring\ndesigns: {FOLDER}\n"
+        "branches: {rcs: {file: ring.madx, kind: ring}}\n"
+        f"ramps:\n  rcs: {{branch: rcs, workbook: {DATABASE}, "
+        "energy_sheet: 9GeV Lat, rf_sheet: RF Ramp 9GeV Lat}\n"
+    )
     before = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
-    written = add_ein_ramp(folder, FOLDER)
+    main(["import", str(folder), "--ramps"])  # then the folder's check: this one's EIC names are stale
     after = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
-    assert set(after) - set(before) == set(written) and all(after[p] == data for p, data in before.items())
+    assert {p.name for p in set(after) - set(before)} == {"rcs.yaml", "rcs.csv"}
+    assert all(after[p] == data for p, data in before.items())
     assert read_ramps(folder) == {"rcs": ramp}

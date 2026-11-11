@@ -19,6 +19,12 @@ A synchrotron with a ramp profile (ADR 0013) holds its beam at injection until
 it is told to ramp; then its energy and RF follow the profile turn by turn, the
 bunch is extracted after the flattop, and the ring is at injection again with a
 fresh bunch (its ramp down, which has no beam, is not tracked).
+
+A ring with pulsed kickers (ADR 0019, an accumulator such as the EIN's BAR) takes
+each bunch down the lines before it, on its injection pulses, and adds it to the
+stored one; its extraction pulses take the stored bunch out into the line after
+it. The kickers' pulses reach the bunch turn by turn, and the turn a bunch
+crosses the septum is tracked in parts (``transfer.py``).
 """
 
 import json
@@ -38,10 +44,11 @@ from pydantic import Field
 
 from eicvibe.diagnostics.analysis import averaged_tune
 from eicvibe.diagnostics.bpm import NO_BEAM
-from eicvibe.domain.lattice import ElementKind, Lattice
+from eicvibe.domain.lattice import ElementKind, Lattice, Route
 from eicvibe.domain.lattice._base import DomainModel
 from eicvibe.domain.machine import MachineRegistry
 from eicvibe.domain.machine.power import design_value
+from eicvibe.domain.machine.pulses import RingPulses
 from eicvibe.domain.machine.ramps import RampProfile, ramp_cavities, ramp_period, ramp_problems
 from eicvibe.engines import engine as find_engine
 from eicvibe.engines.adapter import rereferenced
@@ -50,11 +57,14 @@ from eicvibe.engines.convert import C_LIGHT, ZERO_PHASE, reference, rf_phase
 from eicvibe.engines.model import effective
 from eicvibe.engines.remote import EngineHost
 from eicvibe.engines.worker import EngineWorker, RemoteSession
+from eicvibe.store.beams import DeliveredBeam
 
-from .errors import BpmModel, MachineErrors, VirtualBpms
+from .errors import BpmModel, Fluctuations, MachineErrors, VirtualBpms
 from .history import BpmHistory, RunInfo
 from .matching import Matching, ring_matching
+from .pulses import Firing, fire
 from .schedule import Program, Schedule
+from .transfer import Injector, Jitter, RingTransfer
 
 
 class Beam(DomainModel):
@@ -166,6 +176,10 @@ class RingRun:
         errors: MachineErrors | None = None,
         ramp: RampProfile | None = None,
         host: EngineHost | None = None,
+        pulses: RingPulses | None = None,
+        route: Route | None = None,
+        delivered: DeliveredBeam | None = None,
+        jitter: Jitter | None = None,
     ) -> None:
         layout = lattice.layout(branch)
         if not layout.periodic:
@@ -177,12 +191,38 @@ class RingRun:
         self.directory = Path(directory)
         self.ramp_profile = ramp
         """The ring's ramp (ADR 0013), which :meth:`ramp` runs; None: it stays at injection."""
+        self.pulses = pulses
+        """The ring's pulsed kickers (ADR 0019): with injection pulses it takes each bunch down the lines
+        before it and adds it to the stored one (an accumulator); with extraction pulses :meth:`extract`
+        takes the stored bunch out into the line after it."""
+        self._transfer: RingTransfer | None = None
+        if pulses is not None:
+            name = lattice.branch(branch).name
+            if pulses.branch != name:
+                raise ValueError(f"pulses {pulses.name} are {pulses.branch}'s, not {name}'s")
+            if route is None or route.name != pulses.route:
+                raise ValueError(f"{name}'s pulses need the route they name, {pulses.route}")
+            self._transfer = RingTransfer.of(lattice, route, layout.id)
+            if pulses.injection is not None and self._transfer.landing is None:
+                raise ValueError(f"route {route.name} brings no beam into {name} to inject")
+            if pulses.extraction is not None and self._transfer.after is None:
+                raise ValueError(f"route {route.name} takes no beam out of {name} to extract")
+        self.delivered = delivered
+        """The beam an injector delivers where the pulses' route starts (ADR 0012): the injected bunches
+        are samples of it; None: Gaussians matched where the route starts."""
+        self.jitter = jitter or Jitter()
+        """The injected bunches' shot-to-shot jitter, where the route starts."""
         self.engine = engine or ("xsuite" if ramp is not None else default_engine())
         self.host = host
         """Where the engine runs (ADR 0015): None here, in a process of its own."""
-        if effects is None:  # the RF acts; a ring that ramps radiates, where its engine tracks radiation
-            effects = frozenset({Effect.LONGITUDINAL}) | (_radiation(self.engine) if ramp else frozenset())
+        if effects is None:  # the RF acts; a ring that ramps or stores bunches radiates, where its engine can
+            radiates = ramp is not None or pulses is not None
+            effects = frozenset({Effect.LONGITUDINAL}) | (
+                _radiation(self.engine) if radiates else frozenset()
+            )
         self.options = Options(fidelity=fidelity, effects=effects)
+        self._line_options = Options(fidelity=fidelity)
+        """The lines' tracking, once through: no radiation, as a route run's."""
         self._matching_options = Options(fidelity=fidelity, effects=effects - {Effect.QUANTUM_EXCITATION})
         """A bunch's matching: quantum excitation, being random, has no closed orbit."""
         self._cycle: dict[str, Any] | None = None
@@ -255,6 +295,12 @@ class RingRun:
         self._centroids = np.zeros((2, 0, 0))
         self._synchrotron = 0.0
         self._changed = -(10**9)
+        self._lines: dict[str, RemoteSession] = {}
+        """Sessions of the lines the pulses' route brings the beam down and takes it on in."""
+        self._injector: Injector | None = None
+        self._firings: list[Firing] = []
+        """Programs fired and waiting for their event's turn, in order."""
+        self._pulse_jitter = np.random.default_rng([self.beam.seed, 19])
 
     # -- life --------------------------------------------------------------------------
 
@@ -264,8 +310,15 @@ class RingRun:
         self._session = self._worker.open_session(
             self.lattice, self.branch, self.options, self._engine_values()
         )
-        if self.errors is not None:
-            self._schedule.noise = self.errors.fluctuations(self.revolution_period)
+        if self.errors is not None:  # the ring's supplies, turn by turn (the lines' are not modelled yet)
+            noise = self.errors.fluctuations(self.revolution_period)
+            mine = [
+                s
+                for s in (noise.supplies if noise else [])
+                if len(self._on_ring(dict.fromkeys(s.keys))) == len(s.keys)
+            ]
+            self._schedule.noise = Fluctuations(mine, self.revolution_period) if mine else None
+        injected = self._open_lines()
         matching = self._matching()
         info = RunInfo(
             id=self.run_id or f"{self.lattice.branch(self.branch).name}-{datetime.now(UTC):%Y%m%dT%H%M%S}",
@@ -287,12 +340,13 @@ class RingRun:
             bpms=self.bpm_names,
             occurrences=list(self.observe),
             s=self.bpm_s,
-            beam=self.beam.model_dump() | {"matched": matching.summary(self.beam)},
+            beam=self.beam.model_dump() | {"matched": matching.summary(self.beam)} | injected,
             resolution=self.bpm.resolution,
             orbit_resolution=self.bpm.orbit_resolution,
             retention_bytes=self.retention_bytes,
             values={f"{o} {p}": v for (o, p), v in self.values.items()},
             ramp=self._ramp_summary(),
+            pulses=self._pulses_summary(),
         )
         self._writer = BpmHistory.create(self.directory, info)
         self._writer.slow_noise = self._bpms.orbit_noise
@@ -318,10 +372,61 @@ class RingRun:
         self._stopping.set()
         if self._thread is not None:
             self._thread.join(timeout)
-        if self._session is not None:
-            self._session.close()
+        for session in [self._session, *self._lines.values()]:
+            if session is not None:
+                session.close()
         if self._worker is not None:
             self._worker.close()
+
+    def _on_ring(self, values: Mapping[tuple[str, str], float]) -> dict[tuple[str, str], float]:
+        """Those of ``values`` that are the ring's: its session takes no other branch's."""
+        return {k: v for k, v in values.items() if self.lattice.placement(k[0]).branch_id == self.branch}
+
+    def _open_lines(self) -> dict[str, Any]:
+        """Sessions of the lines the pulses' route brings the beam down and takes it on in, and the
+        injector at the route's start; what ``run.json`` says of the injected beam."""
+        if self._transfer is None:
+            return {}
+        for branch in self._transfer.lines:
+            self._lines[branch] = self._worker.open_session(
+                self.lattice, branch, self._line_options, self._engine_values()
+            )
+        if self.pulses.injection is None:
+            return {}
+        path = self._transfer.injection_route
+        start, origin = self._worker.route_start(self.lattice, path, self._line_options, self.values)
+        pool = None
+        first = path.segments[0]
+        if self.delivered is not None:
+            layout = self.lattice.layout(first.branch)
+            if layout.branch.name != self.delivered.branch or layout.placements[0].id != first.start:
+                raise ValueError(f"route {path.name} does not start where the beam is delivered")
+            pool = self.delivered.about(reference("injector", self.lattice, first.branch)["pc"])
+        self._injector = Injector(self.beam, self.jitter, start, pool)
+        injected = {"route": self._transfer.route.name, "jitter": self.jitter.model_dump()}
+        if self.delivered is not None:
+            injected["delivered"] = {"branch": self.delivered.branch, "source": self.delivered.source}
+        else:
+            injected["matched"] = {"to": origin, **start.model_dump()}
+        return {"injected": injected}
+
+    def _pulses_summary(self) -> dict[str, Any] | None:
+        pulses = self.pulses
+        if pulses is None:
+            return None
+        programs = {
+            which: [k.model_dump(exclude_defaults=True) for k in program.kicks]
+            for which in ("injection", "extraction")
+            if (program := getattr(pulses, which)) is not None
+        }
+        return {
+            "name": pulses.name,
+            "route": pulses.route,
+            "shape": pulses.shape.value,
+            "width": pulses.width,
+            "jitter": pulses.jitter,
+            **programs,
+        }
 
     def __enter__(self) -> RingRun:
         return self if self._thread else self.start()
@@ -420,18 +525,28 @@ class RingRun:
 
         Each setting ramps from its value at the next turn to the new one over ``ramp_turns`` turns,
         turn by turn in the engine; one still ramping starts again from where it is, so nothing jumps.
+        The lines a ring with pulses injects from and extracts into (ADR 0019) take theirs at once, as a
+        line's magnets settle between pulses.
         """
-        values = dict(values)
+        everything = dict(values)
+        values = self._on_ring(everything)
+        lines = {k: v for k, v in everything.items() if k not in values}
 
         def update() -> None:
             now = self._turn
             self._changed = now
-            if self._schedule.change(now, values, self.ramp_turns):  # a step: into the session at once
+            for branch, session in self._lines.items():
+                if mine := {
+                    k: v for k, v in lines.items() if self.lattice.placement(k[0]).branch_id == branch
+                }:
+                    session.update(self._engine_values(mine))
+            self.values.update(lines)
+            if values and self._schedule.change(now, values, self.ramp_turns):  # a step: in at once
                 self._session.update(self._engine_values(values))
             self._writer.event(
                 now,
                 "settings",
-                values={f"{o} {p}": v for (o, p), v in values.items()},
+                values={f"{o} {p}": v for (o, p), v in everything.items()},
                 ramp_turns=self.ramp_turns,
                 **note,
             )
@@ -497,7 +612,9 @@ class RingRun:
         return turns if self.turns is None else min(turns, self.turns - first)
 
     def inject(self) -> None:
-        """Replace the beam with a fresh bunch (at injection: a ramping ring takes none)."""
+        """Inject a bunch (at injection: a ramping ring takes none). A ring with injection pulses (an
+        accumulator) takes it down the lines before it, on its pulses, and adds it to the stored bunch;
+        any other ring's beam is replaced with a fresh bunch matched to it."""
 
         def inject() -> None:
             if self._cycle is not None:
@@ -508,6 +625,30 @@ class RingRun:
             self._inject()
 
         self._commands.put(inject)
+
+    def extract(self) -> None:
+        """Fire the extraction pulses: the stored bunch goes over the septum's knife into the line after
+        the ring, as far as the bump takes it (ADR 0019)."""
+        if self.pulses is None or self.pulses.extraction is None:
+            raise ValueError(f"{self.lattice.branch(self.branch).name} has no extraction pulses")
+        self._commands.put(lambda: self._fire("extraction"))
+
+    @property
+    def firing(self) -> list[dict[str, Any]]:
+        """The programs fired and waiting for their turn: which, and the turn of its event."""
+        return [{"program": f.which, "turn": f.event} for f in list(self._firings)]
+
+    def _fire(self, which: str) -> None:
+        """Fire a pulse program for an event as soon as its earliest pulse can come: the event's turn is
+        the one the bunch passes the septum on, after any event already waiting."""
+        at = self._transfer.landing if which == "injection" else self._transfer.leaving
+        firing = fire(self.pulses, which, self.lattice, at, 0, self.revolution_period, self._pulse_jitter)
+        event = self._turn + max(0, -firing.first)
+        if self._firings:
+            event = max(event, self._firings[-1].last + 1 - firing.first)
+        firing = firing.moved(event)
+        self._firings.append(firing)
+        self._schedule.pulses.append(firing)
 
     # -- the ramp (ADR 0013) ---------------------------------------------------------------
 
@@ -627,6 +768,9 @@ class RingRun:
             return
         bunch = self._coordinates
         self._writer.event(self._turn, "extract", energy=profile.energy.extraction, **_bunch_summary(bunch))
+        # The ramp's capture is whole now: saved before the ring says it is at injection again, so whoever
+        # sees the ramp extracted finds its capture (the next bunch's matching takes a while).
+        self._save_captures()
         self._coordinates = np.zeros((0, 6))
         self._cycle = None
         rf = self._schedule.end_program()  # the cavities at their settings again
@@ -658,6 +802,9 @@ class RingRun:
         }
 
     def _inject(self, matching: Matching | None = None) -> None:
+        if self._injector is not None:  # an accumulator: the bunch comes down its lines, on its pulses
+            self._fire("injection")
+            return
         matching = matching or self._matching()
         self._coordinates = matching.bunch(self._bunches, self.beam)
         self._pc = self._design[0]
@@ -756,9 +903,14 @@ class RingRun:
 
     def _chunk(self) -> None:
         first, n_bpm = self._turn, len(self.observe)
+        if self._firings and self._firings[0].event <= first:  # a bunch crosses the septum this turn
+            self._event_turn(self._firings.pop(0))
+            return
         turns = self._call_turns(first)
         if self._cycle is not None:  # a call ends where the bunch is extracted
             turns = max(1, min(turns, self._cycle["extraction"] - first))
+        if self._firings:  # and before a pulsed injection's or extraction's turn
+            turns = max(1, min(turns, self._firings[0].event - first))
         started = time.time()
         if len(self._coordinates) == 0:  # no beam: the BPMs read nothing
             time.sleep(0.05)
@@ -823,6 +975,72 @@ class RingRun:
             self._writer.event(self._turn, "loss", particles=lost, remaining=len(self._coordinates))
         if self._cycle is not None:
             self._after_ramp_chunk(first)
+        self._save_captures()
+
+    def _event_turn(self, firing: Firing) -> None:
+        """The turn a pulsed injection or extraction happens on, tracked in parts (``transfer.py``) with
+        the kickers at that turn's pulses: the bunch injected joins the stored one where it lands, or the
+        stored one leaves into the line after the ring. Its BPMs read the turn as on any other."""
+        turn = self._turn
+        momentum, moving = self._schedule.at(turn)
+        if momentum is not None:
+            raise RuntimeError("pulses fire at a fixed energy, not while the ring ramps")
+        self._session.update(self._on_ring(self._engine_values()) | moving)
+        started, stored = time.time(), len(self._coordinates)
+        kicks = {self.lattice.placement(o).name: v for (o, _), v in firing.peaks.items()}
+        if firing.which == "injection":
+            bunch = self._injector.bunch()
+            arriving, in_lines = self._transfer.deliver(self._lines, bunch, self._line_options)
+            done = self._transfer.injection_turn(
+                self._session, self._coordinates, arriving, self.observe, self.options
+            )
+            detail = {"sent": len(bunch), "lost_in_lines": in_lines, "stored": stored, "kicks": kicks}
+        else:
+            line = self._lines[self._transfer.after.branch]
+            done, entering, out = self._transfer.extraction_turn(
+                self._session, line, self._coordinates, self.observe, self.options, self._line_options
+            )
+        finished = time.time()
+        x, y, count = done.x[:, None], done.y[:, None], done.count[:, None]
+        readings = self._bpms.read(x, y, count)
+        self._writer.append(turn, *readings, (started, finished), slow=self._bpms.systematic(x, y, count))
+        self._coordinates = done.particles
+        self._turn += 1
+        self._schedule.advance(self._turn)
+        # The kickers at their own settings again: a call's ramps set any pulse still to come, and a ring
+        # left without beam tracks nothing to set them.
+        self._session.update(self._engine_values({key: self._value(key, self._turn) for key in firing.keys}))
+        if firing.which == "injection":
+            joined = len(arriving)
+            self._writer.event(turn, "inject", particles=joined, **detail)
+            self._trigger("inject", self.buffer_turns // 8)  # the injection's oscillations
+            self._centroids = np.zeros((2, 0, 0))  # the tune monitor starts again
+        else:
+            name = self.lattice.branch(self._transfer.after.branch).name
+            centre = entering.mean(axis=0) if len(entering) else np.full(6, np.nan)
+            self._writer.event(
+                turn,
+                "extract",
+                into=name,
+                particles=len(out.particles),
+                left=len(entering),
+                lost_in_line=out.lost,
+                remaining=len(done.particles),
+                kicks=kicks,
+                x=float(centre[0]),
+                px=float(centre[1]),
+                **{k: v for k, v in _bunch_summary(entering).items() if k != "particles"},
+            )
+            self._trigger("extract", 3 * self.buffer_turns // 4)  # the turns before it
+            self._tune_monitor(x, y, self._turn)
+        if done.lost:
+            self._writer.event(
+                self._turn,
+                "loss",
+                particles=sum(done.lost.values()),
+                remaining=len(done.particles),
+                at=done.lost,
+            )
         self._save_captures()
 
     def _tune_monitor(self, x: np.ndarray, y: np.ndarray, end: int) -> None:

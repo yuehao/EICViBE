@@ -77,3 +77,24 @@ def test_allowed_groups_follow_the_pals_kind_lists():
     assert ALLOWED_GROUPS[ElementKind.REFERENCE_CHANGE] == reference_change
     # PALS's EGun is under construction; RFP for its voltage, as Bmad's PALS writer gives it.
     assert "RFP" in ALLOWED_GROUPS[ElementKind.EGUN]
+
+
+def test_magnets_carry_their_bore_and_good_field_region():
+    """BoreP, an EICViBE extension: the magnet around the beam pipe, on magnets only."""
+    poled = {k for k, groups in ALLOWED_GROUPS.items() if "BoreP" in groups}
+    assert poled == {
+        ElementKind.BEND,
+        ElementKind.MULTIPOLE,
+        ElementKind.QUADRUPOLE,
+        ElementKind.SEXTUPOLE,
+        ElementKind.OCTUPOLE,
+        ElementKind.SOLENOID,
+        ElementKind.KICKER,
+    }
+    quad = element(kind="Quadrupole", length=0.3, BoreP={"radius": 0.05, "good_field_radius": 0.025})
+    assert (quad.BoreP.radius, quad.BoreP.good_field_radius, quad.BoreP.gap) == (0.05, 0.025, None)
+    assert element(kind="Quadrupole", length=0.3, BoreP={}).BoreP is None  # all defaults: no group
+    with pytest.raises(ValidationError, match="greater than 0"):
+        element(kind="Quadrupole", length=0.3, BoreP={"radius": -0.01})
+    with pytest.raises(ValidationError, match="does not accept BoreP"):
+        element(kind="Drift", length=1.0, BoreP={"radius": 0.03})

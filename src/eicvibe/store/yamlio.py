@@ -14,6 +14,24 @@ from typing import Any
 
 from ruamel.yaml import YAML
 from ruamel.yaml.comments import CommentedMap, CommentedSeq
+from ruamel.yaml.nodes import ScalarNode
+from ruamel.yaml.representer import RoundTripRepresenter
+from ruamel.yaml.scalarfloat import ScalarFloat
+
+
+def _exact_float(representer: RoundTripRepresenter, value: ScalarFloat) -> ScalarNode:
+    """A float read from a file, written as it was where that reads back to the same value.
+
+    ruamel rebuilds a float it read from its digits and exponent, and some (6.341121763384612e-05)
+    come out a unit in the last place off; those are written in Python's shortest exact form.
+    """
+    node = representer.represent_scalar_float(value)
+    try:
+        if float(node.value) == float(value):
+            return node
+    except ValueError:  # .inf, .nan: as ruamel writes them
+        return node
+    return representer.represent_scalar("tag:yaml.org,2002:float", repr(float(value)))
 
 
 def _yaml() -> YAML:
@@ -21,6 +39,7 @@ def _yaml() -> YAML:
     yaml.width = 1 << 16  # one item per line, however long
     yaml.indent(mapping=2, sequence=4, offset=2)
     yaml.default_flow_style = False
+    yaml.representer.add_representer(ScalarFloat, _exact_float)
     return yaml
 
 

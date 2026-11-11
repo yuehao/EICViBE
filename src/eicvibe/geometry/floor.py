@@ -28,10 +28,13 @@ the magnet's pole faces rather than the two reference orbits: the beams
 take different paths through one rigid magnet. A bend's entrance face is
 turned by -e1 from its orbit and its exit face by +e2 (in its bending
 plane), so a rectangular bend, e1 + e2 = angle, has parallel faces; the
-faces of any other element are square to its orbit. The EIN septum is
-such a magnet: a bend of -0.12 rad with parallel faces for the injected
-and extracted beams, and a straight, pulsed-off kicker for the stored
-beam, so the injected beam leaves it 1.75 mrad (e2) off the stored orbit.
+faces of any other element are square to its orbit. Where the beams also
+cross the face at different places, a patch between the traversal and the
+fork says where and at what angle, and the fork joins the orbits, as PALS
+does: the EIN septum is a bend of -0.12 rad with parallel faces for the
+injected and extracted beams and a straight, pulsed-off kicker for the
+stored beam, and its injected beam leaves the exit face 36.235 mm outside
+the stored orbit and 1.75 mrad (e2) toward it (ADR 0018).
 """
 
 import math

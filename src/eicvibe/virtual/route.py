@@ -23,11 +23,9 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
-from pydantic import Field
 
 from eicvibe.diagnostics.bpm import NO_BEAM
 from eicvibe.domain.lattice import ElementKind, Lattice, Route, route_placements, route_problems
-from eicvibe.domain.lattice._base import DomainModel
 from eicvibe.domain.machine import MachineRegistry
 from eicvibe.domain.machine.power import design_value
 from eicvibe.engines.contracts import Fidelity, Options
@@ -38,19 +36,8 @@ from eicvibe.store.beams import DeliveredBeam
 
 from .errors import BpmModel, MachineErrors, VirtualBpms
 from .history import BpmHistory, RunInfo
-from .matching import twiss_bunch
 from .ring import Beam, default_engine
-
-
-class Jitter(DomainModel):
-    """Shot-to-shot jitter of the injected bunch's centroid, rms."""
-
-    x: float = Field(5e-5, ge=0, description="m")
-    px: float = Field(5e-6, ge=0)
-    y: float = Field(5e-5, ge=0, description="m")
-    py: float = Field(5e-6, ge=0)
-    delta: float = Field(1e-4, ge=0)
-    seed: int = 3
+from .transfer import Injector, Jitter
 
 
 def route_bpms(
@@ -146,8 +133,7 @@ class RouteRun:
         charge = delivered.charge if delivered is not None else self.beam.charge
         self._bpms = VirtualBpms(self.bpm, len(bpms), self.beam.particles, charge, self.bpm_names)
         self._accelerate = _accelerations(lattice, route)
-        self._bunches = np.random.default_rng(self.beam.seed)
-        self._jitter = np.random.default_rng(self.jitter.seed)
+        self._injector: Injector | None = None
         self._commands: queue.Queue[Callable[[], None]] = queue.Queue()
         self._stopping = threading.Event()
         self._stopped = threading.Event()
@@ -172,6 +158,7 @@ class RouteRun:
                         self.lattice, segment.branch, self.options, self._engine_values()
                     )
             self._start, self._origin = self._start_optics()
+            self._injector = Injector(self.beam, self.jitter, self._start, self._pool)
         except BaseException:
             self._worker.close()
             raise
@@ -338,15 +325,7 @@ class RouteRun:
 
     def _shoot(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """One shot along the route: the centroid at every BPM, and how many particles reached it."""
-        j, t = self.jitter, self._start
-        offset = self._jitter.standard_normal(5) * [j.x, j.px, j.y, j.py, j.delta]
-        if self._pool is not None:  # a sample of the delivered beam, moved by the jitter
-            count = min(self.beam.particles, len(self._pool))
-            particles = self._pool[self._bunches.choice(len(self._pool), size=count, replace=False)]
-            particles = particles + np.insert(offset, 4, 0.0)
-        else:
-            centre = np.array([t.x, t.px, t.y, t.py, t.zeta, t.delta]) + np.insert(offset, 4, 0.0)
-            particles = twiss_bunch(self._bunches, self.beam, t, centre)
+        particles = self._injector.bunch()
         xs, ys, counts = [], [], []
         for k, (segment, observe) in enumerate(zip(self.route.segments, self._observe, strict=True)):
             if len(particles) == 0:

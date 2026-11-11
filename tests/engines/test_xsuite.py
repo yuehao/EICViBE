@@ -370,3 +370,34 @@ def test_matching_finds_strengths_that_give_the_optics_asked_for():
     )
     assert not four.success  # four targets, three quadrupoles, and a fourth out of reach: it says so
     assert mismatch(10.0, 0.0, 10.0, 0.0) == 1.0 and mismatch(20.0, 0.0, 10.0, 0.0) == pytest.approx(1.25)
+
+
+def test_a_line_laid_out_off_the_rings_orbit_starts_its_optics_on_its_axis():
+    """An extraction line that begins with a patch (its beam crosses the septum off the stored orbit)
+    starts its optics on its own axis past the patch, where the ring's kickers put the beam; alone and
+    in a route alike. Tracking carries the coordinates as they are (ADR 0007, 0018)."""
+    from eicvibe.domain.lattice import LatticeBuilder, SequentialIds, route_through
+    from eicvibe.engines import route_optics
+    from eicvibe.engines.model import entry_orbit
+
+    b = LatticeBuilder("ext", ids=SequentialIds())
+    b.define("BEG", "BeginningEle", ReferenceP={"species_ref": "electron", "pc_ref": 1e9})
+    b.define("QF", "Quadrupole", length=0.5, MagneticMultipoleP={"Kn1": 1.2})
+    b.define("QD", "Quadrupole", length=0.5, MagneticMultipoleP={"Kn1": -1.2})
+    b.define("D", "Drift", length=2.0)
+    b.define("EXT", "Marker")
+    b.define("OFF", "Patch", PatchP={"x_offset": 0.03, "y_rot": 0.002})
+    b.add_branch("ring", "periodic", ["BEG", "QF", "D", "QD", "D", "EXT"])
+    b.add_branch("line", "linac", ["BEG", "OFF", "QF", "D", "QD", "D"])
+    b.connect_extraction("ring", "line", at="EXT_1")
+    lattice = b.build()
+
+    orbit = entry_orbit(lattice, "line")
+    assert orbit == pytest.approx({"x": 0.03, "px": math.sin(0.002), "y": 0.0, "py": 0.0}, abs=1e-15)
+    assert entry_orbit(lattice, "ring") == {"x": 0.0, "px": 0.0, "y": 0.0, "py": 0.0}
+    past = {p.id for p in lattice.layout("line").placements[2:]}  # from QF on
+    line = machine_optics(ENGINE, lattice)[lattice.layout("line").id]
+    assert line.start.x == pytest.approx(0.03)  # the extracted beam, in the ring's coordinates
+    assert max(abs(x) for o, x in zip(line.occurrences, line.x, strict=True) if o in past) < 1e-12
+    route = route_optics(ENGINE, lattice, route_through(lattice, "out", ["ring", "line"]))
+    assert max(abs(x) for o, x in zip(route.occurrences, route.x, strict=True) if o in past) < 1e-12

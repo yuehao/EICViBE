@@ -135,6 +135,14 @@ class MachineEntry(BaseModel):
         description="A running ring with a ramp: state (injection, ramping, flattop), energy (eV), and while "
         "ramping the turns since it began and to extraction",
     )
+    pulses: list[str] | None = Field(
+        None,
+        description="The ring's pulse programs (ADR 0019): injection (its injections come down the lines "
+        "before it and add to the stored bunch) and extraction; null without pulsed kickers",
+    )
+    firing: list[dict[str, Any]] | None = Field(
+        None, description="A running ring's programs fired and waiting: the program and the turn of its event"
+    )
 
 
 class NewMachine(BaseModel):
@@ -251,7 +259,10 @@ class SnapshotEntry(BaseModel):
 
 
 class BeamRequest(BaseModel):
-    action: Literal["kick", "inject", "ramp"]
+    action: Literal["kick", "inject", "extract", "ramp"] = Field(
+        description="kick: a pinger; inject: a bunch (an accumulator's on its injection pulses, added to the "
+        "stored one); extract: the stored bunch out on the extraction pulses; ramp: a synchrotron's ramp"
+    )
     x: float = Field(0.0, description="Kick angle, rad")
     y: float = 0.0
     reason: str = ""

@@ -31,6 +31,8 @@ routes.yaml               the beam's paths through several branches, by branch n
 measurements/             reserved: the magnetic measurement database
 ramps/<name>.yaml, .csv   a ring's ramp: its energy program (the designers' waveform, by its
                           parameters) and RF program (a table in time) (ADR 0013)
+pulses/<name>.yaml        a ring's pulsed kickers: their waveform and the kicks of its injection
+                          and extraction programs (ADR 0019)
 build/                    generated: lattice.json, registry.json, manifest.json
 ```
 
@@ -55,8 +57,8 @@ A measured curve is `{kind: table, file: transfer/b0-017.csv, field_unit: T, sou
 
 ## Workflow
 
-- `python -m eicvibe.machines.ein EIN_FOLDER` imports the EIN design files into `EIN_FOLDER/machine`. The first run writes every file. Later runs print what the design files change and write the lattice files only with `--write`, keeping ids by name (`adopt_ids`).
-- The EIN import is matched before it is written or compared (`match_ein_lattice`, ADR 0006), so the lattice files hold a matched design: the BAR transparent, both routes into the RCS, one setting of the LTR for both and no BAR mode. `--no-match` imports the design files' strengths as they are. `--match` matches the machine folder's own lattice files in place (`set_design`: each value into the element definition its occurrence places, edited in place so the file keeps its comments; a definition placed more than once, or a parameter an occurrence overrides, is refused); a design already matched writes nothing.
+- `eicvibe import FOLDER` imports the design files by the folder's recipe, `import.yaml` (ADR 0020; until 2026-11-11, `python -m eicvibe.machines.ein EIN_FOLDER`). The first run writes every file. Later runs print what the design files change and write the lattice files only with `--write`, keeping ids by name (`adopt_ids`).
+- The EIN import is matched before it is written or compared (the recipe's `match` steps, ADR 0006, 0020), so the lattice files hold a matched design: the BAR transparent, both routes into the RCS, one setting of the LTR for both and no BAR mode. `--no-match` imports the design files' strengths as they are. `--match` matches the machine folder's own lattice files in place (`set_design`: each value into the element definition its occurrence places, edited in place so the file keeps its comments; a definition placed more than once, or a parameter an occurrence overrides, is refused); a design already matched writes nothing.
 - `eicvibe check FOLDER` loads the folder and reports problems: references that do not resolve, strings whose magnets need different currents, lattice diagnostics. `eicvibe build FOLDER` also writes `build/`.
 - `eicvibe-web FOLDER` serves the machine folder. A saved edit shows on the next request, an operating mode's too (its optics are computed again). A file that does not load leaves the last good revision in place, and the server logs the file and line.
 

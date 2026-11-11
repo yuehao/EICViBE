@@ -250,6 +250,14 @@ def test_a_ring_ramps_on_command_then_extracts_and_takes_a_fresh_bunch(demo, tmp
     lattice, _, _ = demo
     profile = demo_ramp(lattice)
     ring = run(demo, tmp_path / "run", ramp=profile, turns=1000, buffer_turns=256)  # shorter than a ramp
+    saved_by_then: list[set[str]] = []  # the captures saved when each bunch comes in
+    inject = ring._inject
+
+    def watched(*args, **kwargs):
+        saved_by_then.append({c["kind"] for c in ring._writer.captures()})
+        return inject(*args, **kwargs)
+
+    ring._inject = watched
     assert {e.value for e in ring.options.effects} == {
         "longitudinal",
         "radiation_damping",
@@ -279,6 +287,9 @@ def test_a_ring_ramps_on_command_then_extracts_and_takes_a_fresh_bunch(demo, tmp
     tbt = history.capture(capture["id"])
     assert tbt.first_turn == start and tbt.turns == 300
     assert np.isfinite(tbt.x.position).all() and (tbt.x.intensity > 0).all()  # a full bunch, every turn
+    # Saved at extraction, before the ring says it is at injection again and works out the next bunch:
+    # whoever sees the ramp extracted finds its capture.
+    assert len(saved_by_then) == 2 and "ramp" in saved_by_then[1]
 
 
 def test_a_ring_ramps_only_with_a_profile_and_an_engine_that_radiates(demo, tmp_path):

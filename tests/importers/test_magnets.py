@@ -1,4 +1,5 @@
-"""The EIN's magnets' transfer functions and supplies' limits, from its parameter databases (ADR 0014)."""
+"""The EIN's magnets' transfer functions and supplies' limits, from its parameter databases, by its
+recipe's rules (ADR 0014, ADR 0020)."""
 
 import os
 import shutil
@@ -12,40 +13,61 @@ from eicvibe.importers.magnet_tables import (
     read_rcs_magnets,
     read_transfer_line_magnets,
 )
-from eicvibe.machines.ein_magnets import DATABASES, apply_ein_magnets, ein_magnets
+from eicvibe.importers.magnets import apply_magnets, magnet_plan
 from eicvibe.store import check_machine, load_machine
+from eicvibe.store.recipe import IMPORT_FILE, read_recipe
 
 FOLDER = Path(os.environ.get("EICVIBE_EIN_FOLDER", "/Users/haoyue/Research/EIC/virtual_accelerator/EIN"))
 MACHINE = FOLDER / "machine"
 pytestmark = pytest.mark.skipif(
-    not all((FOLDER / p).is_file() for p in DATABASES.values()) or not (MACHINE / "machine.yaml").is_file(),
+    not (MACHINE / IMPORT_FILE).is_file()
+    or not all((FOLDER / d.workbook).is_file() for d in read_recipe(MACHINE).magnets.databases.values()),
     reason="no EIN folder with its parameter databases and machine",
 )
 
 
+def database(key: str):
+    """A database's workbook and its reader's options, as the recipe gives them."""
+    found = read_recipe(MACHINE).magnets.databases[key]
+    return FOLDER / found.workbook, found.model_extra
+
+
+def copy(tmp_path: Path) -> Path:
+    """The EIN machine folder, copied, its recipe pointing at the design files where they are."""
+    folder = tmp_path / "machine"
+    shutil.copytree(MACHINE, folder, ignore=shutil.ignore_patterns("build", "measurements"))
+    recipe = folder / IMPORT_FILE
+    recipe.write_text(recipe.read_text().replace("designs: ..", f"designs: {FOLDER}", 1))
+    return folder
+
+
 def test_the_databases_give_each_magnet_its_field_per_ampere():
-    lines = {m.name: m for m in read_transfer_line_magnets(FOLDER / DATABASES["lines"])}
+    path, options = database("lines")
+    lines = {m.name: m for m in read_transfer_line_magnets(path, **options)}
     bates = lines["LTR_QUA01"]  # 64 turns a pole, 6.5 cm full gap
     assert bates.per_ampere == pytest.approx(2 * MU0 * 64 / 0.0325**2)
     # The sheet's own currents, with its mu0 of 1.257 G cm / A: 3e-4 from ours.
     assert bates.field / bates.per_ampere == pytest.approx(bates.current, rel=4e-4)
     assert lines["QDH1"].per_ampere == pytest.approx(2 * MU0 * 64 / 0.02**2)
     assert lines["LTR_DIP01"].per_ampere == pytest.approx(2 * MU0 * 32 / 0.04)
-    assert max(m.maximum or 0 for m in lines.values()) == pytest.approx(110.86, abs=0.01)  # MIT Bates
-    pre = read_preinjector_magnets(FOLDER / DATABASES["preinjector"])
+    bates = [m.current for name, m in lines.items() if name.lower().startswith("mit bates")]
+    assert max(bates) == pytest.approx(110.86, abs=0.01)  # the most the MIT Bates quadrupole takes
+    path, options = database("preinjector")
+    pre = read_preinjector_magnets(path, **options)
     quads = [m for m in pre if m.kind == "quadrupole"]
     assert len(quads) == 27 and {m.maximum for m in quads} == {150.0}  # 16 V, 150 A supplies
     assert [round(m.per_ampere, 6) for m in quads[:4]] == [0.010053, 0.010053, 0.010053, 0.062832]
     solenoids = [m for m in pre if m.kind == "solenoid" and m.maximum]
     assert len(solenoids) == 16 and solenoids[0].per_ampere == pytest.approx(MU0 * 40 / 0.1)
-    rcs = {m.name: m for m in read_rcs_magnets(FOLDER / DATABASES["rcs"])}
+    path, options = database("rcs")
+    rcs = {m.name: m for m in read_rcs_magnets(path, **options)}
     assert rcs["RCS dipole"].maximum == pytest.approx(3444, abs=1)  # 0.649 T at 9 GeV
     assert rcs["RCS sextupole"].per_ampere == pytest.approx(6 * MU0 * 4 / 0.02**3)
     assert rcs["RCS corrector"].per_ampere == pytest.approx(0.013 / 25.205)
 
 
 def test_the_designers_currents_are_ours_where_the_designs_are_the_same():
-    plan = ein_magnets(load_machine(MACHINE), FOLDER)
+    plan = magnet_plan(load_machine(MACHINE), read_recipe(MACHINE))
     checks = {c.magnet: c for c in plan.checks}
     # The same magnets at the same strengths: the sheets' rounded mu0 (and 1/0.3 for c) apart.
     for magnet in ("ltr/ltr_qua01", "ltr/ltr_dip04", "rte/qfh1", "rte/qf_bates_1", "prj/prj-q6093"):
@@ -66,10 +88,9 @@ def test_the_designers_currents_are_ours_where_the_designs_are_the_same():
 
 
 def test_the_machine_folder_takes_them_in_its_power_file_only(tmp_path):
-    folder = tmp_path / "machine"
-    shutil.copytree(MACHINE, folder, ignore=shutil.ignore_patterns("build", "measurements"))
+    folder = copy(tmp_path)
     before = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
-    path, plan = apply_ein_magnets(folder, FOLDER)
+    path, plan = apply_magnets(folder)
     after = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
     assert [p for p in after if after[p] != before.get(p)] == [path]
     machine = load_machine(folder)
@@ -89,9 +110,8 @@ def test_a_design_beyond_its_supply_is_marked_where_people_see_it(tmp_path):
     from eicvibe.api.views import RevisionViews
     from eicvibe.va.settings import MachineSettings
 
-    folder = tmp_path / "machine"
-    shutil.copytree(MACHINE, folder, ignore=shutil.ignore_patterns("build", "measurements"))
-    apply_ein_magnets(folder, FOLDER)
+    folder = copy(tmp_path)
+    apply_magnets(folder)
     machine = load_machine(folder)
     settings = MachineSettings(machine.lattice, machine.registry, {}).settings
     beyond = sorted(s.name for s in settings.values() if s.beyond)

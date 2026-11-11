@@ -1,11 +1,11 @@
 """The RCS parameter database, an EIC workbook, as EICViBE reads it: the ring's ramp (ADR 0013).
 
-The database (``03_RCS Parameter Database.xlsx`` in the EIN folder's ``einlattices``) has a sheet
-per ramp. Its energy sheet (``9GeV Lat`` for the 40-cell ring) gives the designers' waveform by its
-parameters, each labelled in a cell (``E0=``, ``Ef=``, ``EendLR``, ``RE=``, ``N1=``, the cycle's
-times ``t1=`` to ``t7=`` in ms) and evaluated every millisecond in a table below them; its RF sheet
-(``RF Ramp 9GeV Lat``) the cavities' voltage and synchronous phase they computed for it, in time
-from the ramp's start. :func:`read_rcs_ramp` reads both, and checks the waveform it rebuilds from
+The database has a sheet per ramp; a machine's import recipe names the workbook and the sheets
+(``ramps:`` in import.yaml, ADR 0020; the EIN's 40-cell RCS: ``9GeV Lat``). Its energy sheet gives
+the designers' waveform by its parameters, each labelled in a cell (``E0=``, ``Ef=``, ``EendLR``,
+``RE=``, ``N1=``, the cycle's times ``t1=`` to ``t7=`` in ms) and evaluated every millisecond in a
+table below them; its RF sheet the cavities' voltage and synchronous phase they computed for it, in
+time from the ramp's start. :func:`read_rcs_ramp` reads both, and checks the waveform it rebuilds from
 the parameters against the sheet's table.
 """
 
@@ -25,12 +25,7 @@ MS = 1e-3
 
 
 def read_rcs_ramp(
-    path: str | Path,
-    *,
-    energy_sheet: str = "9GeV Lat",
-    rf_sheet: str = "RF Ramp 9GeV Lat",
-    branch: str = "rcs",
-    name: str = "rcs",
+    path: str | Path, *, energy_sheet: str, rf_sheet: str, branch: str, name: str
 ) -> RampProfile:
     """A ring's ramp from the RCS parameter database: the waveform of ``energy_sheet``, the RF program
     of ``rf_sheet``. Raises ValueError where the sheets are not as expected, or the waveform rebuilt

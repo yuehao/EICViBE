@@ -1,7 +1,7 @@
 """Run a virtual ring or route and look at its BPM data: ``eicvibe-virtual``.
 
     eicvibe-virtual ring MACHINE --branch bar --out runs/bar1 [--turns N] [--kick-x RAD] [--kick-every N]
-                    [--set rfc:RFP.phase=3.14159] [--engine trackpad] [--fidelity standard] [--particles 100]
+                    [--set rfc:RFP.voltage=120e3] [--engine trackpad] [--fidelity standard] [--particles 100]
                     [--errors errors.yaml] [--ramp-at TURN]
     eicvibe-virtual route MACHINE --route bar --out runs/bar-route [--mode MODE] [--shots N] [--rate 2]
                     [--errors errors.yaml]

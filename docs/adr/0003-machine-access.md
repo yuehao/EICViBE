@@ -137,7 +137,7 @@ The virtual accelerator first runs Xsuite in its own process. It moves behind th
 
 ## First machine: the electron injector complex (EIN)
 
-`eicvibe.machines.ein.build_ein(folder)` assembles the EIN into one lattice, connected as in the legacy route notebooks. Its input is the EIN folder of the virtual accelerator project (`virtual_accelerator/EIN`):
+(Amended 2026-11-11 by ADR 0020: what follows is now the EIN machine folder's `import.yaml`, which `eicvibe import` follows; `eicvibe.machines` is gone.) `eicvibe.machines.ein.build_ein(folder)` assembled the EIN into one lattice, connected as in the legacy route notebooks. Its input is the EIN folder of the virtual accelerator project (`virtual_accelerator/EIN`):
 
 - the MAD-X files in `EICVIBE_lattice/madx`, which `EIN_connection.ipynb` converted from the Bmad and Elegant designs of the `einlattices` checkout: LTR_main, LTR_P1, LTR_P2, ITL, BAR, ETL, the 40-cell 9 GeV RCS (RCS9GeV40CellV1) and the 10 GeV RTE;
 - the preinjector beam in `einlattices/LTR`.

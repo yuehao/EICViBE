@@ -91,6 +91,8 @@ class Source:
     """Beams delivered at branch starts (a machine folder's beams/), by branch name (ADR 0012)."""
     ramps: dict[str, Any] = field(default_factory=dict)
     """Rings' ramp profiles (a machine folder's ramps/), by the ring's branch name (ADR 0013)."""
+    pulses: dict[str, Any] = field(default_factory=dict)
+    """Rings' pulsed kickers (a machine folder's pulses/), by the ring's branch name (ADR 0019)."""
 
     def modes(self) -> list[str]:
         if self.folder is None:
@@ -123,6 +125,7 @@ def load_source(path: str | Path) -> Source:
             folder=path,
             beams=dict(machine.beams),
             ramps={r.branch: r for r in machine.ramps.values()},
+            pulses={p.branch: p for p in machine.pulses.values()},
         )
     stem = path.name.removesuffix("_lattice.json")
     registry_path = path.with_name(f"{stem}_registry.json")
@@ -310,12 +313,22 @@ class VirtualAccelerator:
             "warnings": list(getattr(instance.run, "warnings", []) or []),
             "ramp": self._ramp(instance.spec),
             "cycle": getattr(instance.run, "cycle", None) if instance.state == "running" else None,
+            "pulses": self._pulses(instance.spec),
+            "firing": getattr(instance.run, "firing", None) if instance.state == "running" else None,
         }
 
     def _ramp(self, spec: MachineSpec) -> str | None:
         """The ramp profile a ring machine runs on command (ADR 0013); None for a route or a ring without."""
         profile = self.source.ramps.get(spec.target) if spec.kind == "ring" else None
         return profile.name if profile is not None else None
+
+    def _pulses(self, spec: MachineSpec) -> list[str] | None:
+        """The pulse programs a ring machine fires on command (ADR 0019): injection, extraction; None for
+        a route or a ring without pulsed kickers."""
+        pulses = self.source.pulses.get(spec.target) if spec.kind == "ring" else None
+        if pulses is None:
+            return None
+        return [w for w in ("injection", "extraction") if getattr(pulses, w) is not None]
 
     def settings(self, machine_id: str, changed: bool = False) -> list[dict[str, Any]]:
         """Every setting channel: original (design and mode), live, the value now, who changed it."""
@@ -593,6 +606,8 @@ class VirtualAccelerator:
         common["errors"] = MachineErrors(spec.errors, lattice, self._branches(spec), self.source.registry)
         if spec.kind == "ring":
             branch = lattice.layout(spec.target).id
+            pulses = self.source.pulses.get(spec.target)
+            route = self.source.routes.get(pulses.route) if pulses is not None else None
             return RingRun(
                 lattice,
                 branch,
@@ -600,35 +615,46 @@ class VirtualAccelerator:
                 max_rate=spec.rate or self.ring_rate,
                 ramp_turns=spec.ramp_turns,
                 ramp=self.source.ramps.get(spec.target),
+                pulses=pulses,
+                route=route,
+                delivered=self._delivered(route) if route is not None else None,
                 **common,
             )
         route = self.source.routes[spec.target]
-        first = route.segments[0]
-        delivered = self.source.beams.get(lattice.branch(first.branch).name)
-        if delivered is not None and lattice.layout(first.branch).placements[0].id != first.start:
-            delivered = None  # delivered at the branch's start; this route starts further on
         return RouteRun(
             lattice,
             route,
             self.runs / run_id,
             rate=spec.rate or self.route_rate,
-            delivered=delivered,
+            delivered=self._delivered(route),
             **common,
         )
 
+    def _delivered(self, route: Route):
+        """The beam delivered where a route starts (ADR 0012): at its first branch's start, or none."""
+        lattice, first = self.source.lattice, route.segments[0]
+        delivered = self.source.beams.get(lattice.branch(first.branch).name)
+        if delivered is not None and lattice.layout(first.branch).placements[0].id != first.start:
+            return None  # delivered at the branch's start; this route starts further on
+        return delivered
+
     def _branches(self, spec: MachineSpec) -> list[str]:
-        """The branches a machine tracks, by id: its ring, or its route's, in order."""
+        """The branches a machine tracks, by id: its ring (and with pulsed kickers the lines its beam
+        comes down and goes on in, ADR 0019), or its route's, in order."""
         if spec.kind == "ring":
-            return [self.source.lattice.layout(spec.target).id]
+            ring = self.source.lattice.layout(spec.target).id
+            pulses = self.source.pulses.get(spec.target)
+            if pulses is None or pulses.route not in self.source.routes:
+                return [ring]
+            from eicvibe.virtual import RingTransfer
+
+            transfer = RingTransfer.of(self.source.lattice, self.source.routes[pulses.route], ring)
+            return [ring, *transfer.lines]
         return list(dict.fromkeys(s.branch for s in self.source.routes[spec.target].segments))
 
     def _for(self, spec: MachineSpec, values: Values) -> Values:
         """The values a machine's engine takes: those of the branches it tracks."""
-        lattice = self.source.lattice
-        if spec.kind == "ring":
-            branches = {lattice.layout(spec.target).id}
-        else:
-            branches = {s.branch for s in self.source.routes[spec.target].segments}
+        lattice, branches = self.source.lattice, set(self._branches(spec))
         return {k: v for k, v in values.items() if lattice.placement(k[0]).branch_id in branches}
 
     # -- settings ---------------------------------------------------------------------------------
@@ -736,7 +762,9 @@ class VirtualAccelerator:
     def beam(
         self, user: User, machine_id: str, action: str, x: float = 0.0, y: float = 0.0, reason: str = ""
     ) -> None:
-        """Kick (a pinger at the ring's start, rad), inject a fresh bunch, or ramp (ADR 0013)."""
+        """Kick (a pinger at the ring's start, rad), inject a bunch (on the ring's injection pulses, an
+        accumulator's, ADR 0019; else a fresh one), extract it on its extraction pulses, or ramp (ADR
+        0013)."""
         instance = self._instance(machine_id)
         self._may(user, instance, Role.OPERATOR)
         if instance.spec.kind != "ring":
@@ -747,13 +775,15 @@ class VirtualAccelerator:
             instance.run.kick(x, y)
         elif action == "inject":
             instance.run.inject()
+        elif action == "extract":
+            instance.run.extract()  # a ValueError for a ring without extraction pulses
         elif action == "ramp":
             try:
                 instance.run.ramp()
             except RuntimeError as error:  # ramping already
                 raise Conflict(f"{machine_id}: {error}") from None
         else:
-            raise ValueError("the beam takes kick, inject or ramp")
+            raise ValueError("the beam takes kick, inject, extract or ramp")
         self.store.act(
             user.name, action, machine_id, reason, x=x, y=y, run=instance.run_id, turn=instance.position
         )

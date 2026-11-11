@@ -84,6 +84,10 @@ def test_an_operator_ramps_a_ring_and_it_comes_back_to_injection(server):
     assert done["capture"].endswith("-ramp") and done["capture_turns"] == 300  # every turn of it, its BPMs'
     actions = people["admin"].get("/api/v1/va/actions", params={"machine": made["id"]}).json()
     assert any(a["action"] == "ramp" and a["user"] == "olga" for a in actions)
+    # A synchrotron without pulsed kickers (ADR 0019) extracts at the end of its ramp, not on command.
+    assert machine(client, made["id"])["pulses"] is None
+    extract = people["olga"].post(f"/api/v1/va/machines/{made['id']}/beam", json={"action": "extract"})
+    assert extract.status_code == 422 and "has no extraction pulses" in extract.json()["detail"]
     people["olga"].post(f"/api/v1/va/machines/{made['id']}/stop", json={"reason": "done"})
 
 

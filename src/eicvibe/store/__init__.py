@@ -22,6 +22,7 @@ from .machine import (
     write_machine,
     write_settings,
 )
+from .pulses import read_pulses, write_pulses
 from .ramps import read_ramps, write_ramp
 from .yamlio import FileError
 
@@ -39,12 +40,14 @@ __all__ = [
     "load_lattice",
     "load_machine",
     "name_ids",
+    "read_pulses",
     "read_ramps",
     "read_settings",
     "set_design",
     "source_files",
     "update_names",
     "write_machine",
+    "write_pulses",
     "write_ramp",
     "write_settings",
 ]

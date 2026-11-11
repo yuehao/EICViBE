@@ -1,7 +1,17 @@
-"""``eicvibe check FOLDER`` and ``eicvibe build FOLDER`` for machine folders."""
+"""``eicvibe`` for machine folders.
+
+eicvibe check FOLDER      load the folder and report problems
+eicvibe build FOLDER      check, then write build/
+eicvibe import FOLDER     import the design files by the folder's import.yaml (ADR 0020): the first
+                          time, write the folder; then show how they differ from the lattice files,
+                          and with --write replace those. --match matches the lattice files in place,
+                          --ramps writes the rings' ramps, --magnets the supplies' transfer functions
+eicvibe pulses FOLDER     list the rings' pulse programs; --solve finds their kicks to their aims
+"""
 
 import argparse
 import sys
+from collections import Counter
 from pathlib import Path
 
 from .machine import build_machine, check_machine, load_machine, update_names
@@ -15,8 +25,52 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("folder", type=Path)
     build = commands.add_parser("build", help="check, then write build/ (lattice, registry, manifest)")
     build.add_argument("folder", type=Path)
+    imports = commands.add_parser(
+        "import",
+        help="import the design files by the folder's import.yaml (ADR 0020)",
+        description="Import the design files by the machine folder's import.yaml (ADR 0020). The first "
+        "time it writes the folder; later it shows how the design files differ from the lattice files, "
+        "and --write replaces those (devices, naming, settings and routes people edited are kept). The "
+        "import is matched first by the recipe's match steps, unless --no-match.",
+    )
+    imports.add_argument("folder", type=Path, help="the machine folder, holding import.yaml")
+    imports.add_argument("--write", action="store_true", help="replace the lattice files with the import")
+    imports.add_argument(
+        "--devices",
+        action="store_true",
+        help="with --write: device references follow renamed magnets, and new instruments become BPMs",
+    )
+    imports.add_argument(
+        "--no-match", action="store_true", help="import the design files' strengths as they are"
+    )
+    imports.add_argument(
+        "--match", action="store_true", help="match the folder's own lattice files in place, by the recipe"
+    )
+    imports.add_argument("--ramps", action="store_true", help="add or replace the rings' ramps (ramps/) only")
+    imports.add_argument(
+        "--magnets",
+        action="store_true",
+        help="give the supplies the parameter databases' transfer functions and limits "
+        "(devices/power.yaml only)",
+    )
+    imports.add_argument(
+        "--convert-bmad", action="store_true", help="first stage the recipe's Bmad designs as MAD-X again"
+    )
+    imports.add_argument(
+        "--bmad-bin", type=Path, help="the folder of Bmad's programs (tao, bmad_to_mad_sad_elegant)"
+    )
+    imports.add_argument("--engine", default="xsuite", help="the engine that matches: xsuite or trackpad")
+    pulses = commands.add_parser("pulses", help="the rings' pulse programs; --solve finds their kicks")
+    pulses.add_argument("folder", type=Path)
+    pulses.add_argument("names", nargs="*", help="the pulse files (pulses/<name>.yaml); all by default")
+    pulses.add_argument("--solve", action="store_true", help="find the kicks' peaks to their programs' aims")
+    pulses.add_argument("--engine", default="xsuite")
     args = parser.parse_args(argv)
     try:
+        if args.command == "import":
+            return _import(args)
+        if args.command == "pulses":
+            return _pulses(args)
         problems = check_machine(args.folder)
         machine = load_machine(args.folder)
     except FileError as error:
@@ -44,6 +98,143 @@ def main(argv: list[str] | None = None) -> int:
         for path in build_machine(args.folder).values():
             print(f"wrote {path}")
         return 1 if [p for p in problems if not p.startswith("names: ")] else 0
+    return 1 if problems else 0
+
+
+def _import(args) -> int:
+    from eicvibe.domain.lattice import with_design
+    from eicvibe.importers import machine as importing
+    from eicvibe.importers.matching import match_design, match_report
+
+    from .machine import ROUTES_FILE, is_machine, load_lattice, read_routes, read_routes_file, set_design
+    from .ramps import write_ramp
+    from .recipe import designs_folder
+
+    folder = Path(args.folder)
+    recipe = importing.recipe_of(folder)
+    if args.convert_bmad:
+        from eicvibe.importers.bmad import bmad_tools
+
+        for source, conversion in importing.stage_bmad(
+            folder, recipe, tools=bmad_tools(args.bmad_bin)
+        ).items():
+            print(f"{source} -> {conversion.madx}")
+            for note in conversion.notes:
+                print(f"  {note}")
+    if (args.match or args.ramps or args.magnets) and not is_machine(folder):
+        print(f"error: {folder} is not a machine folder yet: import its design files first", file=sys.stderr)
+        return 1
+    if args.ramps:
+        for ramp in importing.ramps(folder, recipe):
+            for path in write_ramp(folder, ramp):
+                print(f"wrote {path}")
+        return _report(folder)
+    if args.magnets:
+        from eicvibe.importers.magnets import apply_magnets, magnets_report
+
+        path, plan = apply_magnets(folder, recipe)
+        print(f"wrote {path}")
+        print("\n".join(magnets_report(plan)))
+        return _report(folder)
+    if args.match:
+        if recipe.match is None:
+            print(f"error: {folder}/import.yaml has no match steps", file=sys.stderr)
+            return 1
+        lattice = load_lattice(folder)
+        routes = {r.name: r for r in read_routes(folder, lattice)}
+        found = match_design(lattice, recipe.match, routes, engine=args.engine)
+        print("\n".join(match_report(found, lattice)))
+        changes = set_design(folder, found.values, lattice)
+        print(
+            f"set {len(changes)} strengths in the lattice files"
+            if changes
+            else "already matched: nothing written"
+        )
+        return 0 if found.success else 1
+
+    assembled = importing.assemble(folder, recipe)
+    if recipe.match is not None and not args.no_match:
+        routes = {r.name: r for r in read_routes_file(folder / ROUTES_FILE, assembled.lattice)}
+        found = match_design(assembled.lattice, recipe.match, routes, engine=args.engine)
+        print("matched the design (--no-match imports it as it is):")
+        print("\n".join(match_report(found, assembled.lattice)))
+        assembled = importing.Assembled(
+            with_design(assembled.lattice, found.values),
+            assembled.notes,
+            assembled.sources,
+            assembled.madx_version,
+            assembled.names,
+        )
+    if not is_machine(folder):
+        written = importing.write_new_machine(folder, assembled, recipe)
+        print(
+            f"wrote a new machine folder, {folder} ({len(written)} files) "
+            f"from {designs_folder(folder, recipe)}"
+        )
+    else:
+        changes = importing.update_machine(folder, assembled, write=args.write, devices=args.devices)
+        if not changes:
+            print(f"{folder}: the lattice files match the design files")
+        else:
+            counts = Counter(f"{c.kind.value} {c.entity}" for c in changes)
+            print(f"{folder}: the design files differ from the lattice files:")
+            print("  " + ", ".join(f"{n} {what}" for what, n in sorted(counts.items())))
+            for change in changes[:40]:
+                print(f"  {change}")
+            if len(changes) > 40:
+                print(f"  ... and {len(changes) - 40} more")
+            print(
+                ("replaced the lattice files" + (" and updated the device files" if args.devices else ""))
+                if args.write
+                else "nothing written; --write replaces the lattice files, --devices also the device files"
+            )
+    return _report(folder)
+
+
+def _pulses(args) -> int:
+    from .machine import load_lattice, read_routes
+    from .pulses import read_pulses, write_pulses
+
+    folder = Path(args.folder)
+    found = read_pulses(folder)
+    names = args.names or sorted(found)
+    if unknown := [n for n in names if n not in found]:
+        print(f"error: no pulses/{', '.join(unknown)}.yaml in {folder}", file=sys.stderr)
+        return 1
+    if args.solve:
+        from eicvibe.virtual.bumps import solve_pulses
+
+        lattice = load_lattice(folder)
+        routes = {r.name: r for r in read_routes(folder, lattice)}
+        for name in names:
+            found[name] = solve_pulses(lattice, routes, found[name], engine=args.engine)
+            print(f"wrote {write_pulses(folder, found[name])}")
+    for name in names:
+        pulses = found[name]
+        print(
+            f"{name}: ring {pulses.branch}, route {pulses.route}, "
+            f"{pulses.shape.value} {pulses.width * 1e9:g} ns"
+        )
+        for which in ("injection", "extraction"):
+            program = getattr(pulses, which)
+            if program is None:
+                continue
+            kicks = ", ".join(
+                f"{k.kicker} {k.peak * 1e3:.4f}" + (f" (turn {k.turn:+d})" if k.turn else "")
+                for k in program.kicks
+            )
+            print(f"  {which}: {kicks} (mrad of {program.kicks[0].parameter})")
+    return _report(folder) if args.solve else 0
+
+
+def _report(folder: Path) -> int:
+    try:
+        problems = check_machine(folder)
+    except FileError as error:
+        print(f"error: {error}")
+        return 1
+    for problem in problems:
+        print(f"  {problem}")
     return 1 if problems else 0
 
 

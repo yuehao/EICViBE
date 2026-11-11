@@ -1,6 +1,6 @@
 import itertools
 
-from eicvibe.domain.lattice import ChangeKind, LatticeBuilder, adopt_ids, diff
+from eicvibe.domain.lattice import ChangeKind, LatticeBuilder, SequentialIds, adopt_ids, diff
 
 
 def test_identical_revisions_have_no_changes(machine):
@@ -91,4 +91,28 @@ def test_a_reimport_keeps_the_identity_of_what_it_only_renamed(fodo):
     assert sorted((c.entity, c.field, c.old, c.new) for c in diff(fodo, renamed)) == [
         ("element", "name", "QF", "QF_MAIN"),
         ("occurrence", "name", "QF_1", "QF_MAIN_1"),
+    ]
+
+
+def test_a_new_entity_never_takes_an_id_the_old_revision_used(fodo):
+    """Fresh ids follow the order an import makes things in, so an element made first shifts every
+    later id onto one the old revision gave something else: the new element gets another id rather
+    than that one's identity (and its devices), and what was there keeps its own."""
+    b = LatticeBuilder("fodo", ids=SequentialIds())
+    b.define("BPM", "Instrument")  # made first: it takes the id QF had
+    b.define("QF", "Quadrupole", length=0.5, MagneticMultipoleP={"Kn1": 1.2}, tags=["QUAD"])
+    b.define("QD", "Quadrupole", length=0.5, MagneticMultipoleP={"Kn1": -1.2}, tags=["QUAD"])
+    b.define("D", "Drift", length=2.0)
+    b.add_branch("cell", "periodic", ["BPM", "QF", "D", "QD", "D"])
+    fresh = b.build()
+    assert fresh.element("BPM").id == fodo.element("QF").id  # the clash adopt_ids must undo
+    adopted = adopt_ids(fresh, fodo)
+    for name in ("QF_1", "D_1", "QD_1", "D_2"):
+        assert adopted.placement(name, branch="cell").id == fodo.placement(name, branch="cell").id
+    old_ids = {e.id for e in fodo.elements} | {p.id for p in fodo.layout("cell").placements}
+    assert adopted.element("BPM").id not in old_ids
+    assert adopted.placement("BPM_1", branch="cell").id not in old_ids
+    assert sorted((c.kind.value, c.entity) for c in diff(fodo, adopted)) == [
+        ("added", "element"),
+        ("added", "occurrence"),
     ]

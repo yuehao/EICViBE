@@ -1,0 +1,587 @@
+"""A machine folder from its designers' files, by its recipe (``import.yaml``, ADR 0020).
+
+The recipe (:mod:`eicvibe.store.recipe`) says which design file makes which branch, how the
+branches join, what the files leave out or give wrong, and how the device files start. This module
+follows it and knows no machine:
+
+- :func:`assemble`: each branch imported (MAD-X, :mod:`.madx`), cut, joined by forks and septa,
+  corrected; the preinjector from its survey and deck (ADR 0012);
+- :func:`write_new_machine` writes a folder the first time: lattice, naming and device files, beams
+  and ramps; :func:`update_machine` compares a fresh import with the lattice files and, asked to,
+  replaces them, keeping ids by name (ADR 0005);
+- :func:`describe`: the naming and device files a folder starts with.
+
+A septum is one magnet a ring and its lines pass (ADR 0018). The lines' beams cross its faces
+``offset`` outside the stored orbit along each face's angle: a patch after the injection traversal
+and one before the extraction traversal carry that, so the floor plan puts the lines where they are,
+the loops close and a beam tracked down a line lands where the real one does. Its driven
+traversals state their field (``Kn0``, not the reference field), so that a supply at 0 A means no
+field; its knife is an aperture on each traversal, from each beam's side.
+"""
+
+import fnmatch
+import hashlib
+import itertools
+import math
+import re
+import tempfile
+from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from importlib.metadata import version
+from pathlib import Path
+from types import MappingProxyType
+
+from eicvibe.domain.lattice import (
+    SPECIES,
+    BranchKind,
+    Change,
+    ElementKind,
+    Lattice,
+    LatticeBuilder,
+    adopt_ids,
+    derived_id,
+    diff,
+)
+from eicvibe.domain.machine import (
+    MachineDescription,
+    NamingArea,
+    NamingRepository,
+    RampProfile,
+    SharedMagnet,
+    default_repository,
+    describe_machine,
+)
+from eicvibe.geometry.floor import Frame, rotation_y
+from eicvibe.store import FileError, load_lattice, update_names, write_machine
+from eicvibe.store.beams import DeliveredBeam, file_source, write_beam
+from eicvibe.store.device_files import add_bpms, rename_references
+from eicvibe.store.lattice_files import write_lattice
+from eicvibe.store.machine import write_index
+from eicvibe.store.ramps import write_ramp
+from eicvibe.store.recipe import (
+    IMPORT_FILE,
+    Fork,
+    MarkerAfter,
+    Place,
+    Recipe,
+    Septum,
+    designs_folder,
+    read_recipe,
+)
+
+from .madx import ImportNote
+
+#: The patches a septum adds, at the line's side of each traversal.
+INJECTION_PATCH, EXTRACTION_PATCH = "injection_offset", "extraction_offset"
+
+
+@dataclass(frozen=True)
+class Assembled:
+    """A machine's lattice as its recipe makes it, and how it was made."""
+
+    lattice: Lattice
+    notes: tuple[ImportNote, ...]
+    sources: Mapping[str, Path]
+    """Every design file read, by role."""
+    madx_version: str
+    names: Mapping[tuple[str, str], str] = field(default_factory=lambda: MappingProxyType({}))
+    """EIC names the design files give, by (branch, occurrence name)."""
+
+
+def recipe_of(folder: str | Path) -> Recipe:
+    """A machine folder's recipe; FileError where it has none."""
+    folder = Path(folder)
+    recipe = read_recipe(folder)
+    if recipe is None:
+        raise FileError(
+            folder / IMPORT_FILE, "no import recipe: write one to import the design files (ADR 0020)"
+        )
+    return recipe
+
+
+def assemble(
+    folder: str | Path, recipe: Recipe | None = None, *, workdir: str | Path | None = None
+) -> Assembled:
+    """The lattice the recipe of the machine folder ``folder`` makes from its design files.
+
+    MAD-X runs in ``workdir``, by default a temporary directory, so that the scripts' output does not
+    land beside the design files.
+    """
+    from .madx import import_madx
+
+    folder = Path(folder)
+    recipe = recipe or recipe_of(folder)
+    designs = designs_folder(folder, recipe)
+    with tempfile.TemporaryDirectory(prefix="eicvibe-import-") as scratch:
+        run_in = workdir or scratch
+        imports = {
+            key: import_madx(
+                designs / source.file,
+                kind=BranchKind.PERIODIC if source.kind == "ring" else BranchKind.LINAC,
+                name=key,
+                workdir=run_in,
+            )
+            for key, source in recipe.branches.items()
+        }
+
+    counter = itertools.count()
+    builder = LatticeBuilder(
+        recipe.name, ids=lambda prefix: derived_id(prefix, recipe.name, "assembly", str(next(counter)))
+    )
+    for key, result in imports.items():
+        builder.include(result.lattice, prefix=f"{key}.")
+        builder.update_branch(f"{key}.{result.lattice.branches[0].name}", name=key)
+    for key, source in recipe.branches.items():
+        if source.end_at is not None:
+            _cut_after(builder, key, source.end_at)
+        if source.start_after is not None:
+            _cut_through(builder, key, source.start_after)
+    pre = _preinjector(designs, recipe) if recipe.preinjector is not None else None
+    if pre is not None:
+        builder.include(pre.lattice)
+    for connection in recipe.connections:
+        if connection.fork is not None:
+            _fork(builder, connection.fork)
+        else:
+            _septum(builder, connection.septum)
+    _drop_unplaced(builder)
+
+    draft = builder.build()
+    for key, source in recipe.branches.items():
+        start = draft.layout(key).placements[0]
+        if source.initial is not None:
+            builder.update_element(start.definition.id, **_bmad_beginning(designs / source.initial))
+        if source.energy is not None:
+            reference = start.element.ReferenceP
+            mass = SPECIES[reference.species_ref].mass
+            momentum = math.sqrt((source.energy - mass) * (source.energy + mass))
+            builder.update_element(
+                start.definition.id,
+                ReferenceP={"species_ref": reference.species_ref, "pc_ref": momentum, "E_tot_ref": None},
+            )
+        if source.rf_voltage is not None:
+            cavities = [p for p in draft.layout(key).placements if p.kind is ElementKind.RFCAVITY]
+            for definition in {p.definition.id for p in cavities}:
+                builder.update_element(definition, RFP={"voltage": source.rf_voltage / len(cavities)})
+    names = [e.name for e in draft.elements]
+    for pattern, groups in recipe.elements.items():
+        matched = fnmatch.filter(names, pattern)
+        if not matched:
+            raise ValueError(f"{IMPORT_FILE}: elements: {pattern!r} matches no element")
+        for name in matched:
+            builder.update_element(name, **groups)
+    lattice = builder.build()
+
+    notes = tuple(note for result in imports.values() for note in result.notes)
+    read = {key: (designs / s.file).resolve() for key, s in recipe.branches.items()}
+    read |= {
+        f"{key}_initial": (designs / s.initial).resolve() for key, s in recipe.branches.items() if s.initial
+    }
+    madx = next(iter(imports.values())).madx_version
+    if pre is None:
+        return Assembled(lattice, notes, read, madx)
+    return Assembled(lattice, notes + pre.notes, read | pre.files, madx, MappingProxyType(pre.names))
+
+
+def stage_bmad(folder: str | Path, recipe: Recipe | None = None, *, tools=None) -> dict:
+    """Stage the recipe's Bmad designs as the MAD-X files its branches read, through Bmad's own writer,
+    corrected (ADR 0002). Returns each conversion, by Bmad file."""
+    from .bmad import bmad_to_madx
+
+    folder = Path(folder)
+    recipe = recipe or recipe_of(folder)
+    designs = designs_folder(folder, recipe)
+    conversions = {}
+    for source in recipe.branches.values():
+        if source.bmad is not None:
+            (designs / source.file).parent.mkdir(parents=True, exist_ok=True)
+            conversions[source.bmad] = bmad_to_madx(designs / source.bmad, designs / source.file, tools=tools)
+    return conversions
+
+
+# -- the naming and device files ------------------------------------------------------------------
+
+
+def describe(assembled: Assembled | Lattice, recipe: Recipe) -> MachineDescription:
+    """The naming rules and devices a folder starts with: the recipe's areas, series and shared magnets.
+
+    Every magnet is on a power circuit; the kinds of a branch's ``series`` are wired in strings
+    (magnets of the same length and design strength share a supply), others have their own. A
+    shared magnet is named once, at its home traversal, and its supply sets its driven traversals'
+    field (a septum's, by default). Device ids do not depend on the names.
+    """
+    lattice = assembled.lattice if isinstance(assembled, Assembled) else assembled
+    given = assembled.names if isinstance(assembled, Assembled) else {}
+    branches = {
+        b.name: (
+            (
+                NamingArea(
+                    prefix=recipe.devices.areas[b.name], start=0.0, end=lattice.layout(b.name).length + 1.0
+                ),
+            )
+            if b.name in recipe.devices.areas
+            else None
+        )
+        for b in lattice.branches
+    }
+    septa = {c.septum.name: c.septum for c in recipe.connections if c.septum is not None}
+    components = {c.name for c in lattice.shared_components}
+    shared = {
+        name: SharedMagnet(
+            home=spec.home,
+            driven=spec.driven or (septa[name].driven if name in septa else ()),
+            abbreviation=spec.abbreviation,
+        )
+        for name, spec in recipe.devices.shared.items()
+        if name in components
+    }
+    return describe_machine(
+        lattice,
+        branches,
+        series=dict(recipe.devices.series),
+        shared=shared,
+        names={lattice.placement(n, branch=b).id: eic for (b, n), eic in given.items()},
+    )
+
+
+def repository(recipe: Recipe) -> NamingRepository:
+    """The naming repository, with the recipe's area prefixes and device abbreviations: with it,
+    :meth:`~eicvibe.domain.machine.MachineRegistry.naming_problems` reports only what is not
+    temporary by choice."""
+    return default_repository().extended(
+        areas=recipe.devices.areas.values(),
+        devices=recipe.devices.abbreviations,
+        note=f"{recipe.name}'s import recipe: area prefixes and device abbreviations",
+    )
+
+
+# -- beams and ramps ------------------------------------------------------------------------------
+
+
+def delivered_beams(
+    folder: str | Path, lattice: Lattice, recipe: Recipe | None = None
+) -> list[DeliveredBeam]:
+    """The beams the recipe delivers at branch starts, about each branch's reference momentum."""
+    from .parmela import read_distribution
+
+    folder = Path(folder)
+    recipe = recipe or recipe_of(folder)
+    designs = designs_folder(folder, recipe)
+    beams = []
+    for branch, source in recipe.beams.items():
+        reference = lattice.initial_conditions(lattice.layout(branch).id).reference
+        path = designs / source.parmela
+        particles = read_distribution(path, reference_pc=reference.pc_ref, species=reference.species_ref)
+        beams.append(
+            DeliveredBeam(
+                branch, particles, source.charge, reference.pc_ref, file_source(path, code=source.note)
+            )
+        )
+    return beams
+
+
+def ramps(folder: str | Path, recipe: Recipe | None = None) -> list[RampProfile]:
+    """The rings' ramps the recipe reads from parameter databases (ADR 0013)."""
+    from .rcs_database import read_rcs_ramp
+
+    folder = Path(folder)
+    recipe = recipe or recipe_of(folder)
+    designs = designs_folder(folder, recipe)
+    return [
+        read_rcs_ramp(
+            designs / r.workbook, energy_sheet=r.energy_sheet, rf_sheet=r.rf_sheet, branch=r.branch, name=name
+        )
+        for name, r in recipe.ramps.items()
+    ]
+
+
+# -- the machine folder ---------------------------------------------------------------------------
+
+
+def machine_source(assembled: Assembled) -> dict:
+    """Where the lattice came from, for machine.yaml: importer, MAD-X, each file read and its SHA-256."""
+    return {
+        "importer": "eicvibe.importers.machine",
+        "eicvibe": version("eicvibe"),
+        "madx": assembled.madx_version,
+        "files": {
+            role: {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+            for role, path in assembled.sources.items()
+        },
+        "notes": dict(Counter(f"{n.severity.value}: {n.code}" for n in assembled.notes)),
+    }
+
+
+def write_new_machine(
+    folder: str | Path,
+    assembled: Assembled,
+    recipe: Recipe | None = None,
+    description: MachineDescription | None = None,
+) -> list[Path]:
+    """Write a machine folder the first time: lattice, naming and device files (:func:`describe`), the
+    beams the recipe delivers and its rings' ramps. From then on people edit them, and
+    :func:`update_machine` touches only the lattice files."""
+    folder = Path(folder)
+    recipe = recipe or recipe_of(folder)
+    written = write_machine(
+        folder,
+        assembled.lattice,
+        description or describe(assembled, recipe),
+        source=machine_source(assembled),
+    )
+    for beam in delivered_beams(folder, assembled.lattice, recipe):
+        written += write_beam(folder, beam)
+    for ramp in ramps(folder, recipe):
+        written += write_ramp(folder, ramp)
+    return written
+
+
+def update_machine(
+    folder: str | Path, assembled: Assembled, *, write: bool = False, devices: bool = False
+) -> tuple[Change, ...]:
+    """What a fresh import changes in ``folder``'s lattice files; with ``write``, apply it.
+
+    The import keeps the ids of every element, occurrence and branch whose name it keeps, or that it
+    only renamed (:func:`renamed_occurrences`), so devices stay attached. Writing replaces the lattice
+    files and the provenance in machine.yaml; naming, device, settings and route files are left as
+    people edited them, unless ``devices``: then their references follow the renamed occurrences,
+    and instruments the import adds become BPMs (:func:`update_devices`).
+    """
+    folder = Path(folder)
+    old = load_lattice(folder)
+    renamed = renamed_occurrences(old, assembled.lattice)
+    new = adopt_ids(assembled.lattice, old, renamed)
+    changes = diff(old, new)
+    if write and devices:
+        update_devices(folder, old, new, renamed)
+    if write:
+        write_index(folder, new, machine_source(assembled))
+        write_lattice(new, folder)
+        update_names(folder)  # the EIC names, by the naming files people keep
+    return changes
+
+
+def renamed_occurrences(old: Lattice, new: Lattice) -> dict[tuple[str, str], str]:
+    """Occurrences ``new`` has under another name than ``old``: ``(branch, new name)`` to the old name.
+
+    An occurrence is the same when it is of the same kind and length and ends at the same place in
+    the same branch, and only its name differs (drifts aside, whose names follow the elements around
+    them).
+    """
+
+    def unnamed(lattice: Lattice, others: Lattice) -> dict[tuple, str]:
+        out = {}
+        branches = {b.name for b in others.branches}
+        for branch in lattice.branches:
+            if branch.name not in branches:
+                continue
+            names = {p.name for p in others.layout(branch.name).placements}
+            for placed in lattice.layout(branch.name).placements:
+                if placed.name in names or placed.kind is ElementKind.DRIFT:
+                    continue
+                key = (branch.name, placed.kind, round(placed.length, 9), round(placed.s_exit, 6))
+                out[key] = placed.name
+        return out
+
+    before, after = unnamed(old, new), unnamed(new, old)
+    return {(key[0], name): before[key] for key, name in after.items() if key in before}
+
+
+def update_devices(
+    folder: str | Path, old: Lattice, new: Lattice, renamed: Mapping[tuple[str, str], str]
+) -> list[Path]:
+    """Keep the device files on the lattice: references follow ``renamed``, new instruments become BPMs.
+
+    Everything else people wrote in the naming and device files stays. Returns the files changed.
+    """
+    folder = Path(folder)
+    changed = rename_references(folder, {f"{b}/{was}": f"{b}/{name}" for (b, name), was in renamed.items()})
+    instruments = {
+        (branch.name, p.name)
+        for branch in old.branches
+        for p in old.layout(branch.name).placements
+        if p.kind is ElementKind.INSTRUMENT
+    }
+    added = [
+        f"{branch.name}/{p.name}"
+        for branch in new.branches
+        for p in new.layout(branch.name).placements
+        if p.kind is ElementKind.INSTRUMENT
+        and (branch.name, p.name) not in instruments
+        and (branch.name, p.name) not in renamed
+    ]
+    if added and (path := add_bpms(folder, added, [b.name for b in new.branches])):
+        changed.append(path)
+    return changed
+
+
+# -- joining --------------------------------------------------------------------------------------
+
+
+def _place(builder: LatticeBuilder, branch: str, place: Place | None) -> str | None:
+    """An occurrence's name in ``branch``."""
+    if place is None or isinstance(place, str):
+        return place
+    assert isinstance(place, MarkerAfter)
+    return _marker_after(builder.build(), branch, f"{branch}.{place.marker_after}")
+
+
+def _fork(builder: LatticeBuilder, fork: Fork) -> None:
+    builder.add_fork(
+        fork.source,
+        fork.to,
+        to=_place(builder, fork.to, fork.at),
+        to_side=fork.side,
+        after=_place(builder, fork.source, fork.after),
+        before=_place(builder, fork.source, fork.before),
+    )
+
+
+def _traversal(where: str) -> tuple[str, str]:
+    branch, _, name = where.partition("/")
+    if not name:
+        raise ValueError(f"{IMPORT_FILE}: a septum's traversal is branch/occurrence, not {where!r}")
+    return branch, name
+
+
+def _septum(builder: LatticeBuilder, septum: Septum) -> None:
+    """A septum's traversals, the forks through it, the patches that carry its offset, its driven
+    traversals' field and its knife (see the module)."""
+    draft = builder.build()
+    ring, ring_name = _traversal(septum.ring)
+    offset_mm, side = 1e3 * abs(septum.offset), "outside" if septum.offset > 0 else "inside"
+    source = f" ({septum.source})" if septum.source else ""
+    roles = {"circulation": (ring, ring_name)}
+    if septum.injection is not None:
+        line, name = roles["injection"] = _traversal(septum.injection)
+        e2 = draft.placement(name, branch=line).element.BendP.e2
+        builder.connect_injection(line, ring, via=(name, ring_name), component=septum.name)
+        injected = Frame((septum.offset, 0.0, 0.0), rotation_y(-e2))  # on the exit face, in the stored frame
+        description = (
+            f"The injected beam leaves the septum {offset_mm:g} mm {side} the stored orbit, on its exit "
+            "face, "
+            f"{1e3 * e2:g} mrad toward it{source}. From the injected orbit to the stored one."
+        )
+        _add_patch(builder, line, INJECTION_PATCH, injected.inverse(), description, after=name)
+    if septum.extraction is not None:
+        line, name = roles["extraction"] = _traversal(septum.extraction)
+        e1 = draft.placement(name, branch=line).element.BendP.e1
+        builder.share(septum.name, {"circulation": (ring, ring_name), "extraction": (line, name)})
+        extracted = Frame((septum.offset, 0.0, 0.0), rotation_y(e1))  # on the entrance face
+        description = (
+            f"The extracted beam enters the septum {offset_mm:g} mm {side} the stored orbit, on its entrance "
+            f"face, {1e3 * e1:g} mrad away from it{source}. From the stored orbit to the extracted one."
+        )
+        _add_patch(builder, line, EXTRACTION_PATCH, extracted, description, before=name)
+        builder.add_fork(ring, line, to=EXTRACTION_PATCH, before=ring_name)
+    draft = builder.build()
+    for role in septum.driven:
+        if role not in roles:
+            raise ValueError(
+                f"{IMPORT_FILE}: septum {septum.name} drives {role}, which it has no traversal for"
+            )
+        placed = draft.placement(roles[role][1], branch=roles[role][0])
+        builder.update_element(
+            placed.definition.id,
+            MagneticMultipoleP={"Kn0": placed.element.BendP.angle_ref / placed.length},
+            BendP={"Kn0_from_g_ref": False},
+        )
+    if septum.knife is not None:
+        # One plate: the stored beam's side limits x at its inner face; the lines' beams, on their side
+        # of its other face, in their own coordinates.
+        inner, outer = septum.knife.inner, septum.knife.inner + septum.knife.thickness
+        sign = 1.0 if septum.offset > 0 else -1.0
+        line_side = round(sign * outer - septum.offset, 12)
+        stored = {"x_max": inner} if sign > 0 else {"x_min": -inner}
+        lines = {"x_min": line_side} if sign > 0 else {"x_max": line_side}
+        knife = {"shape": "RECTANGULAR", "thickness": septum.knife.thickness}
+        apertures = [(roles["circulation"], stored, "BOTH_ENDS")]
+        if "injection" in roles:
+            apertures.append((roles["injection"], lines, "EXIT_END"))
+        if "extraction" in roles:
+            apertures.append((roles["extraction"], lines, "ENTRANCE_END"))
+        for (branch, name), limit, location in apertures:
+            definition = draft.placement(name, branch=branch).definition.id
+            builder.update_element(definition, ApertureP={**knife, **limit, "location": location})
+
+
+def _add_patch(
+    builder: LatticeBuilder, branch: str, name: str, frame: Frame, description: str, **where
+) -> None:
+    definition = builder.define(
+        f"{branch}.{name}", ElementKind.PATCH, PatchP=_patch(frame), MetaP={"description": description}
+    )
+    builder.insert(branch, definition, name=name, **where)
+
+
+def _patch(frame: Frame) -> dict[str, float]:
+    """PatchP of a patch from a frame to ``frame`` (given in it), turned about y only."""
+    theta, phi, psi = frame.angles
+    if abs(phi) > 1e-15 or abs(psi) > 1e-15:
+        raise ValueError(f"a patch turned about x or z as well: {frame}")
+    return {"x_offset": frame.r[0], "y_offset": frame.r[1], "z_offset": frame.r[2], "y_rot": theta}
+
+
+def _cut_after(builder: LatticeBuilder, branch: str, occurrence: str) -> None:
+    """Remove everything after ``occurrence``."""
+    placements = builder.build().layout(branch).placements
+    index = _index(placements, branch, occurrence)
+    for placed in placements[index + 1 :]:
+        builder.remove(placed.id)
+
+
+def _cut_through(builder: LatticeBuilder, branch: str, occurrence: str) -> None:
+    """Remove everything between the BeginningEle and ``occurrence``, inclusive."""
+    placements = builder.build().layout(branch).placements
+    index = _index(placements, branch, occurrence)
+    for placed in placements[1 : index + 1]:
+        builder.remove(placed.id)
+
+
+def _index(placements, branch: str, occurrence: str) -> int:
+    index = next((i for i, p in enumerate(placements) if p.name == occurrence), None)
+    if index is None:
+        raise ValueError(f"{IMPORT_FILE}: {branch} has no {occurrence!r} to cut at")
+    return index
+
+
+def _marker_after(lattice: Lattice, branch: str, definition: str) -> str:
+    """Name of the marker right after the one placement of ``definition`` in ``branch``."""
+    placements = lattice.layout(branch).placements
+    indices = [i for i, p in enumerate(placements) if p.definition.name == definition]
+    if len(indices) != 1:
+        raise ValueError(f"{branch} places {definition!r} {len(indices)} times; expected once")
+    following = placements[indices[0] + 1]
+    if following.kind is not ElementKind.MARKER:
+        raise ValueError(
+            f"{branch}: {following.name} after {definition!r} is a {following.kind.value}, not a marker"
+        )
+    return following.name
+
+
+def _drop_unplaced(builder: LatticeBuilder) -> None:
+    lattice = builder.build()
+    placed = {o.element for b in lattice.branches for o in b.occurrences}
+    for element in lattice.elements:
+        if element.id not in placed:
+            builder.remove_element(element.id)
+
+
+def _bmad_beginning(path: Path) -> dict:
+    """TwissP and FloorP from the BEGINNING[...] lines of a Bmad file."""
+    values = {
+        key.lower(): float(value)
+        for key, value in re.findall(r"^\s*BEGINNING\[(\w+)\]\s*=\s*(\S+)", path.read_text(), re.MULTILINE)
+    }
+    twiss_keys = ("beta_a", "alpha_a", "beta_b", "alpha_b", "eta_x", "etap_x", "eta_y", "etap_y")
+    twiss = {key: values[key] for key in twiss_keys if key in values}
+    floor_keys = (("x_position", "x"), ("y_position", "y"), ("z_position", "z"), ("theta_position", "theta"))
+    floor = {target: values[source] for source, target in floor_keys if source in values}
+    return {"TwissP": twiss, **({"FloorP": floor} if floor else {})}
+
+
+def _preinjector(designs: Path, recipe: Recipe):
+    from .preinjector import build_preinjector
+
+    return build_preinjector(designs, recipe.preinjector, recipe.name)

@@ -1,6 +1,6 @@
-"""The magnet tables of the EIN's parameter databases, as EICViBE reads them (ADR 0014).
+"""The magnet tables of the EIC's parameter databases, as EICViBE reads them (ADR 0014).
 
-The EIC parameter databases (workbooks in the EIN folder's ``einlattices``) give each magnet type's
+The EIC parameter databases (workbooks) give each magnet type's
 coils and aperture, the current its designers computed for its field, and, for some, the most current
 it or its supply takes. What makes a magnet's field per ampere is its turns and aperture, by the
 formula its designers used:
@@ -15,9 +15,15 @@ Each reader returns :class:`MagnetDesign` records, one per magnet or type, with 
 from that formula (the exact mu0: the sheets round it to 1.257 or 1/796178, 3e-4 off), and its
 designers' own numbers to check against. Only what a sheet states is read; a corrector whose sheet
 gives no coil is left out.
+
+The readers know each workbook's layout. What a machine's workbook holds is given to them, from the
+machine's import recipe (``magnets:`` in import.yaml, ADR 0020): its sheets' names, the rows and
+headings that name its magnets, and which supply rates which magnet.
 """
 
+import fnmatch
 import math
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -51,6 +57,8 @@ class MagnetDesign:
     """The beam energy of ``field`` and ``current``, eV."""
     length: float | None = None
     """m"""
+    aperture: float | None = None
+    """m: a quadrupole's or sextupole's bore radius, a dipole's full gap."""
     note: str = ""
     """Its coil and aperture, and where the numbers come from."""
 
@@ -58,12 +66,12 @@ class MagnetDesign:
 # -- the LTR-RTE transfer line database ---------------------------------------------------------
 
 
-def read_transfer_line_magnets(path: str | Path, sheet: str = "magnets_feb2026") -> list[MagnetDesign]:
-    """The LTR's and RTE's dipoles and quadrupoles, and the MIT Bates quadrupole's maximum.
+def read_transfer_line_magnets(path: str | Path, *, sheet: str) -> list[MagnetDesign]:
+    """A transfer-line database's dipoles and quadrupoles (layout ``transfer-lines``).
 
-    A row gives a magnet's length, full gap, energies, field at the highest energy, turns and the
-    current there (``Imax``). Rows without turns (a septum, a kicker, correctors to be decided) are
-    left out.
+    A row of ``sheet`` gives a magnet's length, full gap, energies, field at the highest energy, turns
+    and the current there (``Imax``). Rows without turns (a septum, a kicker, correctors to be
+    decided) are left out.
     """
     rows = read_xlsx(path)[sheet]
     out: list[MagnetDesign] = []
@@ -83,12 +91,13 @@ def read_transfer_line_magnets(path: str | Path, sheet: str = "magnets_feb2026")
         emax = get("emax [gev]")
         length = get("traj length[cm]") or get("length [cm]")
         if "b'max [g/cm]" in header:  # a quadrupole: 2 mu0 N / r^2
-            r = gap / 2 * CM
+            r = aperture = gap / 2 * CM
             per_ampere = 2 * MU0 * turns / r**2
             field, kind = (get("b'max [g/cm]") or 0.0) * GAUSS / CM, "quadrupole"
             note = f"{turns:g} turns a pole, {gap:g} cm full gap"
         else:  # a dipole: B = mu0 N I / (g / 2)
-            per_ampere = 2 * MU0 * turns / (gap * CM)
+            aperture = gap * CM
+            per_ampere = 2 * MU0 * turns / aperture
             field, kind = (get("bmax[g]") or 0.0) * GAUSS, "dipole"
             note = f"{turns:g} turns a coil, {gap:g} cm gap"
         current = get("imax [a]")
@@ -99,9 +108,9 @@ def read_transfer_line_magnets(path: str | Path, sheet: str = "magnets_feb2026")
                 per_ampere=per_ampere,
                 field=field,
                 current=current,
-                maximum=current if name.lower().startswith("mit bates") else None,
                 energy=emax * GEV if emax is not None else None,
                 length=length * CM if length is not None else None,
+                aperture=aperture,
                 note=f"{note} ({Path(path).name}, {sheet})",
             )
         )
@@ -110,52 +119,54 @@ def read_transfer_line_magnets(path: str | Path, sheet: str = "magnets_feb2026")
 
 # -- the preinjector database -------------------------------------------------------------------
 
-#: The preinjector's supplies (sheet "power supply"): its magnet types' supply models' current ratings
-#: (A) and whether they are bipolar, by the words their rows describe the magnets with.
-_SUPPLY_TYPES = (
-    ("s-bend for gun", "gun dipole"),
-    ("standard quad, linac", "linac quadrupole"),
-    ("long quad, linac", "linac quadrupole"),
-    ("regular gun solenoid", "gun solenoid"),
-    ("spin soleonoid_weak", "spin solenoid"),
-    ("spin soleonoid_strong", "strong solenoid"),
-)
-
 
 def read_preinjector_magnets(
-    path: str | Path, sheet: str = "magnets_Jul2025_latest", supplies: str = "power supply"
+    path: str | Path,
+    *,
+    sheet: str,
+    supplies: str,
+    types: Mapping[str, str],
+    rated: Mapping[str, str],
+    dipole: str,
+    skip: Sequence[str] = (),
 ) -> list[MagnetDesign]:
-    """The preinjector's gun dipole, linac quadrupoles and solenoids, with their supplies' ratings.
+    """An injector database's dipole, quadrupoles and solenoids, with their supplies' ratings (layout
+    ``preinjector``).
 
-    Quadrupoles: length, half gap (bore radius), gradient (G/cm), the current for it, turns a pole.
-    Solenoids: length, field (G), turns, by coil (a bucking pair is two rows, the second unnamed:
-    named here after the first, ``W1:2``). The gun dipole: its gap and the turns of its "ED" coil.
-    Ratings come from the supplies' sheet, by the magnet type its rows name; the Wien filters' short
-    quadrupoles and the correctors are left out (no magnet of the lattice, no coil given).
+    Rows of ``sheet``: quadrupoles' length, half gap (bore radius), gradient (G/cm), the current for it
+    and turns a pole; solenoids' length, field (G) and turns, by coil (a bucking pair is two rows, the
+    second unnamed: named here after the first, ``W1:2``); the dipole's (the row named ``dipole``) gap
+    and the turns of its "ED" coil. Quadrupoles whose names match ``skip`` are left out, as are
+    correctors (no coil given).
+
+    Ratings come from the ``supplies`` sheet: a supply type (``types``: the words its row describes its
+    magnets with, to the type) takes its model's current ('16V-150A ...'). ``rated`` says which type
+    rates which magnets: ``dipole``, ``quadrupole``, or solenoids by name (patterns of the coil's name).
     """
     workbook = read_xlsx(path)
-    ratings = _preinjector_ratings(workbook[supplies])
+    ratings = _preinjector_ratings(workbook[supplies], types)
     rows = workbook[sheet]
     out: list[MagnetDesign] = []
     where = f"({Path(path).name}, {sheet})"
     for row in rows:
         cells = [c.strip() for c in row] + [""] * 12
-        if cells[1] == "Gun bending":  # traj length, H aperture, gap, KinE, angle, ... B, ..., turns (ED)
+        if cells[1] == dipole:  # traj length, H aperture, gap, KinE, angle, ... B, ..., turns (ED)
             gap, turns, field = _number(cells[5]), _number(cells[16]), _number(cells[11])
             per_ampere = 2 * MU0 * turns / (gap * CM)
             out.append(
                 MagnetDesign(
-                    name="Gun bending",
+                    name=dipole,
                     kind="dipole",
                     per_ampere=per_ampere,
                     field=field * GAUSS,
                     current=_number(cells[15]),
-                    maximum=ratings.get("gun dipole"),
+                    maximum=_rating(ratings, rated, "dipole"),
                     length=_number(cells[3]) * CM,
+                    aperture=gap * CM,
                     note=f"{turns:g} turns a coil (ED), {gap:g} cm gap {where}",
                 )
             )
-        elif cells[2] == "quad" and not cells[1].startswith("Wien"):
+        elif cells[2] == "quad" and not any(fnmatch.fnmatch(cells[1], pattern) for pattern in skip):
             length, radius, gradient = _number(cells[3]), _number(cells[4]), _number(cells[5])
             turns = _number(cells[8])
             out.append(
@@ -165,16 +176,27 @@ def read_preinjector_magnets(
                     per_ampere=2 * MU0 * turns / (radius * CM) ** 2,
                     field=gradient * GAUSS / CM,
                     current=_number(cells[7]),
-                    maximum=ratings.get("linac quadrupole"),
+                    maximum=_rating(ratings, rated, "quadrupole"),
                     length=length * CM,
+                    aperture=radius * CM,
                     note=f"{turns:g} turns a pole, {radius:g} cm bore radius {where}",
                 )
             )
-    out += _preinjector_solenoids(rows, ratings, where)
+    out += _preinjector_solenoids(rows, ratings, rated, where)
     return out
 
 
-def _preinjector_solenoids(rows, ratings: dict[str, float], where: str) -> list[MagnetDesign]:
+def _rating(ratings: Mapping[str, float], rated: Mapping[str, str], what: str) -> float | None:
+    """The rating of the supply type that rates ``what`` (a kind, or a solenoid coil's name)."""
+    for pattern, kind in rated.items():
+        if fnmatch.fnmatchcase(what, pattern):
+            return ratings.get(kind)
+    return None
+
+
+def _preinjector_solenoids(
+    rows, ratings: Mapping[str, float], rated: Mapping[str, str], where: str
+) -> list[MagnetDesign]:
     out = []
     first = ""
     for row in rows:
@@ -184,15 +206,8 @@ def _preinjector_solenoids(rows, ratings: dict[str, float], where: str) -> list[
         name = f"{first}:2" if not cells[1] else cells[1]
         first = cells[1] or first
         length, field, turns = _number(cells[3]), _number(cells[5]), _number(cells[8])
-        base = name.split(":")[0]
-        rating = (
-            ratings.get("gun solenoid")
-            if base.startswith("Gun")
-            else ratings.get("strong solenoid")
-            if base == "T1"
-            else ratings.get("spin solenoid")
-            if base in ("W1", "W2", "W3", "B1", "B2")
-            else None
+        rating = _rating(
+            ratings, {k: v for k, v in rated.items() if k not in ("dipole", "quadrupole")}, name.split(":")[0]
         )
         out.append(
             MagnetDesign(
@@ -208,15 +223,15 @@ def _preinjector_solenoids(rows, ratings: dict[str, float], where: str) -> list[
     return out
 
 
-def _preinjector_ratings(rows) -> dict[str, float]:
-    """Supply ratings (A) by magnet type, from the models' names, e.g. '16V-150A (... Unipolar)'."""
+def _preinjector_ratings(rows, types: Mapping[str, str]) -> dict[str, float]:
+    """Supply ratings (A) by supply type, from the models' names, e.g. '16V-150A (... Unipolar)'."""
     ratings: dict[str, float] = {}
     for row in rows:
         cells = [c.strip() for c in row]
         if len(cells) < 11:
             continue
         described = cells[1].lower()
-        for words, kind in _SUPPLY_TYPES:
+        for words, kind in types.items():
             if described.startswith(words):
                 model = cells[10]
                 try:
@@ -231,14 +246,24 @@ def _preinjector_ratings(rows) -> dict[str, float]:
 
 
 def read_rcs_magnets(
-    path: str | Path, ramp: str = "9GeV Lat", magnets: str = "Magnets", families: str = "Magnets9GeV"
+    path: str | Path,
+    *,
+    ramp: str,
+    magnets: str,
+    families: str,
+    quadrupole_turns: float,
+    quadrupole_family: str,
+    sextupole_family: str,
+    corrector: str,
 ) -> list[MagnetDesign]:
-    """The 40-cell RCS's dipole, quadrupole, sextupole and corrector, with their maxima at 9 GeV.
+    """A synchrotron database's dipole, quadrupole, sextupole and corrector, with their maxima at its
+    extraction energy (layout ``rcs``).
 
-    The ramp's sheet (``ramp``) gives the dipole's turns and gap, the quadrupole's bore radius and turns
-    (in its current formula, 4 a pole) and the bending radius; ``families`` the largest normalized
-    strengths at extraction (K1, K2) and the extraction energy; ``magnets`` the sextupole's coil (the
-    0.2 m sextupole) and the corrector redesigned for 13 mT m (2025-10-10), the latest.
+    The ramp's sheet (``ramp``) gives the dipole's turns and gap, the quadrupole's bore radius and the
+    bending radius (the quadrupole's turns a pole, ``quadrupole_turns``, are in its current formula);
+    ``families`` the largest normalized strengths at extraction (K1 of ``quadrupole_family``'s row, K2
+    of ``sextupole_family``'s) and the extraction energy; ``magnets`` the sextupole's coil and the
+    corrector's, in the block under the heading ``corrector``.
     """
     workbook = {title.strip(): rows for title, rows in read_xlsx(path).items()}
     where = f"({Path(path).name}"
@@ -249,13 +274,13 @@ def read_rcs_magnets(
     dipole_turns = _labelled(ramp_rows, "Dipole Turns=", ramp)
     gap = _labelled(ramp_rows, "Dipole Gap [m] = 2G", ramp)
     radius = _labelled(ramp_rows, "Quad Radius[m]", ramp)
-    quad_turns = 4.0  # the sheet's quadrupole current: dBx/dx (r[mm])^2 / 2.52 / 4 turns
-    k1 = _row_value(family_rows, "Quadrupole Long", 3)
-    k2 = _row_value(family_rows, "Sextupole", 4)
+    quad_turns = quadrupole_turns
+    k1 = _row_value(family_rows, quadrupole_family, 3)
+    k2 = _row_value(family_rows, sextupole_family, 4)
     sext_radius = _column(magnet_rows, "Magnet type", "Sextupole", "Inscribed Radius")
     sext_turns = _column(magnet_rows, "Magnet type", "Sextupole", "Number of Turns")
-    corrector_field = _after(magnet_rows, "13 mTm redesign parameters", "Integrated Field Strength (Tm)")
-    corrector_current = _after(magnet_rows, "13 mTm redesign parameters", "Current (A)")
+    corrector_field = _after(magnet_rows, corrector, "Integrated Field Strength (Tm)")
+    corrector_current = _after(magnet_rows, corrector, "Current (A)")
     dipole = MU0 * dipole_turns / gap
     quadrupole = 2 * MU0 * quad_turns / radius**2
     sext = 6 * MU0 * sext_turns / sext_radius**3
@@ -273,6 +298,7 @@ def read_rcs_magnets(
             current=top["dipole"],
             maximum=top["dipole"],
             energy=extraction,
+            aperture=gap,
             note=f"{dipole_turns:g} turns in all, {gap * 100:g} cm gap; its field at "
             f"{extraction / GEV:g} GeV {where}, {ramp})",
         ),
@@ -283,6 +309,7 @@ def read_rcs_magnets(
             field=k1 * rigidity,
             maximum=top["quadrupole"],
             energy=extraction,
+            aperture=radius,
             note=f"{quad_turns:g} turns a pole, {radius * 100:g} cm bore radius {where}, {ramp}); "
             f"K1 {k1:g} at {extraction / GEV:g} GeV at most ({families})",
         ),
@@ -293,6 +320,7 @@ def read_rcs_magnets(
             field=k2 * rigidity,
             maximum=top["sextupole"],
             energy=extraction,
+            aperture=sext_radius,
             note=f"{sext_turns:g} turns a pole, {sext_radius * 100:g} cm bore radius {where}, {magnets}); "
             f"K2 {k2:g} at {extraction / GEV:g} GeV at most ({families})",
         ),
@@ -304,7 +332,7 @@ def read_rcs_magnets(
             field=corrector_field,
             current=corrector_current,
             maximum=corrector_current,
-            note=f"{corrector_field * 1e3:g} mT m at {corrector_current:g} A, the 2025-10-10 redesign "
+            note=f"{corrector_field * 1e3:g} mT m at {corrector_current:g} A, {corrector!r} "
             f"{where}, {magnets})",
         ),
     ]

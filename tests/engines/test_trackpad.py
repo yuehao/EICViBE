@@ -33,7 +33,8 @@ from eicvibe.engines.contracts import (  # noqa: E402
 from eicvibe.engines.trackpad import TrackPadEngine, _julia  # noqa: E402
 from eicvibe.engines.xsuite import XsuiteEngine  # noqa: E402
 from eicvibe.importers import import_cpymad  # noqa: E402
-from eicvibe.machines.preinjector import BRANCHES as PREINJECTOR  # noqa: E402
+
+PREINJECTOR = ("prj", "prj_gun", "prj_spin")  # the EIN preinjector's branches (its import.yaml)
 from tests.engines.test_xsuite import ramped_and_turn_by_turn  # noqa: E402
 from tests.importers.test_madx import RING  # noqa: E402
 

@@ -1,6 +1,6 @@
 """Serve the lattice viewer: ``eicvibe-web LATTICE_OR_FOLDER... [--host H] [--port P] [--workers N]``.
 
-For example, the EIN machine folder that ``python -m eicvibe.machines.ein`` writes::
+For example, the EIN machine folder that ``eicvibe import`` writes by its import.yaml::
 
     eicvibe-web /path/to/EIN/machine --open
 

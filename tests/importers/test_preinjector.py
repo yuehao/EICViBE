@@ -1,28 +1,32 @@
-"""The EIN preinjector (ADR 0012), from its designer's survey and PARMELA deck in the EIN folder."""
+"""The EIN preinjector (ADR 0012), from its designer's survey and PARMELA deck in the EIN folder, as its
+machine folder's recipe (import.yaml) says."""
 
 import math
 import os
-import shutil
 from collections import Counter
 from pathlib import Path
 
-import numpy as np
 import pytest
 
 from eicvibe.domain.lattice import ElementKind
 from eicvibe.domain.machine.naming import LATTICE_NAME
 from eicvibe.geometry.floor import floor_geometry
-from eicvibe.machines.preinjector import build_preinjector, preinjector_beam
+from eicvibe.importers.parmela import read_distribution
+from eicvibe.importers.preinjector import build_preinjector
+from eicvibe.store.recipe import IMPORT_FILE, read_recipe
 
 FOLDER = Path(os.environ.get("EICVIBE_EIN_FOLDER", "/Users/haoyue/Research/EIC/virtual_accelerator/EIN"))
+MACHINE = FOLDER / "machine"
 pytestmark = pytest.mark.skipif(
-    not (FOLDER / "einlattices/Preinjector/parmela/rr6_sep.inp").exists(), reason="EIN folder not found"
+    not (FOLDER / "einlattices/Preinjector/parmela/rr6_sep.inp").exists()
+    or not (MACHINE / IMPORT_FILE).exists(),
+    reason="EIN folder not found",
 )
 
 
 @pytest.fixture(scope="module")
 def pre():
-    return build_preinjector(FOLDER)
+    return build_preinjector(FOLDER, read_recipe(MACHINE).preinjector, "ein")
 
 
 def test_the_main_line_is_the_survey_with_the_decks_strengths(pre):
@@ -101,7 +105,7 @@ def test_the_lattice_engines_leave_it_to_an_injector_code(pre):
 
 def test_it_delivers_parmelas_beam_to_the_ltr():
     pc = 749999825.92  # the LTR's reference
-    p = preinjector_beam(FOLDER, pc)
+    p = read_distribution(FOLDER / read_recipe(MACHINE).beams["ltr"].parmela, reference_pc=pc)
     assert p.shape == (19998, 6)
 
     def twiss(u, up):
@@ -115,32 +119,3 @@ def test_it_delivers_parmelas_beam_to_the_ltr():
     assert twiss(p[:, 2], p[:, 3]) == pytest.approx((3.15e-8, 20.39, -0.748), rel=0.01)
     assert p[:, 4].std() == pytest.approx(0.913e-3, rel=1e-3)
     assert abs(p[:, 5].mean()) < 1e-6 and p[:, 5].std() == pytest.approx(1.72 / 750.0, rel=0.01)
-
-
-@pytest.mark.skipif(
-    shutil.which("madx") is None and not (FOLDER / "EICVIBE_lattice/madx").exists(), reason="no MAD-X files"
-)
-def test_it_joins_a_machine_folder_and_leaves_the_rest_as_it_was(tmp_path):
-    pytest.importorskip("cpymad.madx")
-    from eicvibe.machines.ein import add_ein_preinjector, build_ein, write_ein_machine
-    from eicvibe.store import check_machine, load_machine
-
-    folder = tmp_path / "machine"
-    write_ein_machine(build_ein(FOLDER, preinjector=None), folder)
-    before = {p.relative_to(folder): p.read_text() for p in folder.rglob("*.yaml")}
-    add_ein_preinjector(folder, FOLDER)
-    after = {p.relative_to(folder): p.read_text() for p in folder.rglob("*.yaml")}
-    for path, text in before.items():
-        if path.parts[0] == "lattice" and path.name != "shared.yaml":
-            assert after[path] == text, path  # every branch file the folder had, unchanged
-        elif path.name in ("power.yaml", "diagnostics.yaml", "rf.yaml"):
-            assert after[path].startswith(text.rstrip("\n").rsplit("\n", 1)[0]), path  # only added to
-    machine = load_machine(folder)
-    assert {"prj", "prj_gun", "prj_spin"} <= {b.name for b in machine.lattice.branches}
-    assert machine.beams["ltr"].particles.shape == (19998, 6)
-    assert check_machine(folder) == []
-    powered = {o for c in machine.registry.circuits for m in c.magnets for o in m.occurrences}
-    q1154 = machine.lattice.placement("prj-q1154", branch="prj").id
-    assert q1154 in powered and np.isclose(
-        machine.lattice.placement(q1154).element.MagneticMultipoleP.Bn1, -1.72
-    )

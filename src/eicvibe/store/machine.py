@@ -14,6 +14,7 @@
     settings/*.yaml           operating settings, e.g. a mode's magnet strengths
     beams/<branch>.yaml, .csv the beam delivered at a branch's start (ADR 0012)
     ramps/<name>.yaml, .csv   a ring's ramp: its energy and RF programs (ADR 0013)
+    pulses/<name>.yaml        a ring's pulsed kickers: its injection and extraction (ADR 0019)
     measurements/             reserved: the magnetic measurement database
     build/                    written by ``eicvibe build``; never edited
 
@@ -31,6 +32,7 @@ from typing import Any
 
 from eicvibe.domain.lattice import ElementKind, Lattice, Route, design_values, route_through
 from eicvibe.domain.machine import MachineDescription, MachineRegistry, assemble_registry
+from eicvibe.domain.machine.pulses import RingPulses, pulse_problems
 from eicvibe.domain.machine.ramps import RampProfile, ramp_problems
 
 from .beams import BEAMS_DIR, DeliveredBeam, read_beams
@@ -44,6 +46,7 @@ from .lattice_files import (
     read_lattice,
     write_lattice,
 )
+from .pulses import PULSES_DIR, read_pulses
 from .ramps import RAMPS_DIR, read_ramps
 from .yamlio import FileError, block, flow, mapping, read_yaml, write_yaml
 
@@ -62,6 +65,7 @@ validates them and `eicvibe build` writes build/ (never edit build/).
   devices/rf.yaml           RF stations
   settings/*.yaml           operating settings, e.g. a mode's magnet strengths
   beams/, ramps/            beams delivered at branch starts; rings' ramps (energy and RF programs)
+  pulses/                   rings' pulsed kickers: their injection and extraction programs
   measurements/             reserved: magnetic measurements"""
 
 _SETTINGS_HEADER = """{description}
@@ -91,6 +95,8 @@ class Machine:
     """Beams delivered at branch starts (beams/), by branch name (ADR 0012)."""
     ramps: dict[str, RampProfile] = field(default_factory=dict)
     """Rings' ramps (ramps/), by name (ADR 0013)."""
+    pulses: dict[str, RingPulses] = field(default_factory=dict)
+    """Rings' pulsed kickers (pulses/), by name (ADR 0019)."""
 
 
 ROUTES_FILE = "routes.yaml"
@@ -224,8 +230,11 @@ def load_machine(folder: Path) -> Machine:
     ramps = read_ramps(folder)
     if unknown := sorted({r.branch for r in ramps.values()} - {b.name for b in lattice.branches}):
         raise FileError(folder / RAMPS_DIR, f"ramps of no branch of the lattice: {', '.join(unknown)}")
+    pulses = read_pulses(folder)
+    if unknown := sorted({p.branch for p in pulses.values()} - {b.name for b in lattice.branches}):
+        raise FileError(folder / PULSES_DIR, f"pulses of no branch of the lattice: {', '.join(unknown)}")
     source = dict(index.get("source") or {})
-    return Machine(folder, lattice, description, registry, source, routes, beams, ramps)
+    return Machine(folder, lattice, description, registry, source, routes, beams, ramps, pulses)
 
 
 def write_machine(
@@ -347,6 +356,12 @@ def check_machine(folder: Path) -> list[str]:
     problems += [f"registry: {p}" for p in machine.registry.check_against(machine.lattice)]
     problems += [f"power: {p}" for p in machine.registry.power_problems(machine.lattice)]
     problems += [f"ramps: {p}" for r in machine.ramps.values() for p in ramp_problems(r, machine.lattice)]
+    problems += [
+        f"pulses: {p}"
+        for pulses in machine.pulses.values()
+        for p in pulse_problems(pulses, machine.lattice, machine.routes)
+    ]
+    problems += [f"import: {p}" for p in recipe_problems(folder, machine.lattice)]
     stale = [c for c in update_names(folder, machine, write=False) if c.startswith("eic ")]
     if stale:
         problems.append(
@@ -354,6 +369,26 @@ def check_machine(folder: Path) -> list[str]:
             f"(`eicvibe build` updates them), e.g. {stale[0]}"
         )
     return problems
+
+
+def recipe_problems(folder: Path, lattice: Lattice) -> list[str]:
+    """What is wrong with a folder's import recipe (ADR 0020): a file that is not one, or branches it
+    makes that the lattice files do not have. None without a recipe."""
+    from .recipe import read_recipe
+
+    try:
+        recipe = read_recipe(Path(folder))
+    except FileError as error:
+        return [str(error)]
+    if recipe is None:
+        return []
+    present = {b.name for b in lattice.branches}
+    made = set(recipe.branches) | (
+        {recipe.preinjector.branches.main, recipe.preinjector.branches.gun, recipe.preinjector.branches.spin}
+        if recipe.preinjector is not None
+        else set()
+    )
+    return [f"it makes branch {b}, which the lattice files do not have" for b in sorted(made - present)]
 
 
 def eic_names(registry: MachineRegistry) -> dict[str, str]:

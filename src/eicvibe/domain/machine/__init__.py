@@ -36,6 +36,7 @@ from .power import (
     TransferFunction,
     TransferService,
 )
+from .pulses import Kick, PulseAim, PulseProgram, PulseShape, RingPulses, pulse_problems, waveform
 from .ramps import EnergyRamp, RampProfile, RfProgram, ramp_cavities, ramp_period, ramp_problems
 from .registry import (
     Calibration,
@@ -65,6 +66,7 @@ __all__ = [
     "DeviceType",
     "EicName",
     "EnergyRamp",
+    "Kick",
     "MachineDescription",
     "MachineRegistry",
     "Naming",
@@ -77,9 +79,13 @@ __all__ = [
     "ParsedName",
     "PolynomialTransfer",
     "PowerCircuit",
+    "PulseAim",
+    "PulseProgram",
+    "PulseShape",
     "RampProfile",
     "RfProgram",
     "RfStation",
+    "RingPulses",
     "ServiceTransfer",
     "SharedMagnet",
     "SharedName",
@@ -101,9 +107,11 @@ __all__ = [
     "lattice_name",
     "non_lattice_name",
     "parse_name",
+    "pulse_problems",
     "ramp_cavities",
     "ramp_period",
     "ramp_problems",
     "ring_sectors",
     "slot_names",
+    "waveform",
 ]

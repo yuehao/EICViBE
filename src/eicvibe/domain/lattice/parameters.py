@@ -9,7 +9,9 @@ several ways to state one quantity (``g_ref`` or ``angle_ref``,
 normalized ``Kn1``), one is stored. An importer converts the others, and
 maps legacy aliases such as ``kn1``, ``angle`` or ``hkick``, and records the
 mapping in its report. ``ControlP`` is an EICViBE extension; its ``is_on`` is
-the ungrouped PALS element parameter of that name.
+the ungrouped PALS element parameter of that name. ``BoreP``, a magnet's bore,
+gap and good-field region, is another: PALS describes the beam pipe
+(``ApertureP``) but not the magnet around it.
 
 Only hard invariants are enforced at construction: values that are
 physically meaningless (negative beta, x_min >= x_max) or ambiguous (both
@@ -361,6 +363,26 @@ class ApertureP(ParameterGroup):
         return self
 
 
+class BoreP(ParameterGroup):
+    """The magnet's own aperture and field region (an EICViBE extension: PALS has no such group).
+
+    This is the hardware the beam pipe (``ApertureP``) sits in: the circle a multipole's pole tips
+    touch (``radius``), or the gap between a dipole's, septum's or kicker's poles on the reference
+    orbit (``gap``, its full height, and ``width``). ``good_field_radius`` is where the field
+    meets its specification, and ``reference_radius`` the radius its multipole content is quoted
+    at, in units of 1e-4 of the main field (a rotating coil's radius). Nothing here acts on the
+    beam; engines ignore it.
+    """
+
+    radius: PositiveReal | None = _field(None, "m", "Bore radius: the circle the pole tips touch")
+    gap: PositiveReal | None = _field(None, "m", "Full height of the gap between the poles, on the orbit")
+    width: PositiveReal | None = _field(None, "m", "Full width of the gap between the poles")
+    good_field_radius: PositiveReal | None = _field(
+        None, "m", "Radius within which the field meets its specification"
+    )
+    reference_radius: PositiveReal | None = _field(None, "m", "Radius the multipole content is quoted at")
+
+
 class ControlP(ParameterGroup):
     """Power state and scaling (an EICViBE extension)."""
 
@@ -644,6 +666,7 @@ GROUP_TYPES: dict[str, type[ParameterGroup]] = {
         SolenoidP,
         RFP,
         ApertureP,
+        BoreP,
         ControlP,
         MetaP,
         BodyShiftP,

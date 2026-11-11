@@ -144,7 +144,12 @@ class Client:
         )
 
     def inject(self, machine: str, reason: str = "") -> None:
+        """Inject a bunch: an accumulator's on its injection pulses, added to the stored one (ADR 0019)."""
         self._call("POST", f"/va/machines/{machine}/beam", {"action": "inject", "reason": reason})
+
+    def extract(self, machine: str, reason: str = "") -> None:
+        """Extract a ring's stored bunch on its extraction pulses (ADR 0019)."""
+        self._call("POST", f"/va/machines/{machine}/beam", {"action": "extract", "reason": reason})
 
     def ramp(self, machine: str, reason: str = "") -> None:
         """Ramp a ring as its ramp profile says, from injection to extraction (ADR 0013)."""

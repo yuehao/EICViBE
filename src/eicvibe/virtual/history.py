@@ -91,6 +91,11 @@ class RunInfo(BaseModel):
         description="A ring's ramp profile, which a ramp command runs (ADR 0013): its name, energies (eV), "
         "turns to the flattop and to extraction; the 'ramp' events give the turns it started at",
     )
+    pulses: dict[str, Any] | None = Field(
+        None,
+        description="A ring's pulsed kickers (ADR 0019): the pulses' shape, width (s) and jitter, the route, "
+        "and each program's kicks; the 'inject' and 'extract' events give the peaks each firing had",
+    )
 
 
 @dataclass

@@ -53,22 +53,24 @@ LEGACY_KIND_NAMES = {
 
 _BODY = ("ApertureP", "BodyShiftP", "MetaP", "TrackingP")
 _MAGNET = (*_BODY, "MagneticMultipoleP")
+#: Magnets proper: what may carry the BoreP extension (their bore, gap and good-field region).
+_POLED = (*_MAGNET, "BoreP")
 
 #: Parameter groups each kind may carry: the PALS kind lists without the groups
 #: not adopted here (ElectricMultipoleP, ForkP, ForkFromP, CoordinateSetP) and
-#: without output groups, with FloorP only on BeginningEle, and with the
-#: ControlP extension on every kind.
+#: without output groups, with FloorP only on BeginningEle, with the ControlP
+#: extension on every kind, and the BoreP extension on magnets.
 ALLOWED_GROUPS: dict[ElementKind, frozenset[str]] = {
     kind: frozenset({"ControlP", *groups})
     for kind, groups in {
         ElementKind.DRIFT: _BODY,
-        ElementKind.BEND: (*_MAGNET, "BendP"),
-        ElementKind.MULTIPOLE: _MAGNET,
-        ElementKind.QUADRUPOLE: _MAGNET,
-        ElementKind.SEXTUPOLE: _MAGNET,
-        ElementKind.OCTUPOLE: _MAGNET,
-        ElementKind.SOLENOID: (*_MAGNET, "SolenoidP"),
-        ElementKind.KICKER: _MAGNET,
+        ElementKind.BEND: (*_POLED, "BendP"),
+        ElementKind.MULTIPOLE: _POLED,
+        ElementKind.QUADRUPOLE: _POLED,
+        ElementKind.SEXTUPOLE: _POLED,
+        ElementKind.OCTUPOLE: _POLED,
+        ElementKind.SOLENOID: (*_POLED, "SolenoidP"),
+        ElementKind.KICKER: _POLED,
         ElementKind.RFCAVITY: (*_MAGNET, "RFP", "SolenoidP"),
         ElementKind.CRABCAVITY: (*_MAGNET, "RFP"),  # PALS omits RFP from the list but uses it in its example
         # PALS's EGun is under construction: RFP gives its voltage, as Bmad's PALS writer does (ADR 0012).
@@ -126,6 +128,7 @@ class ElementDefinition(DomainModel):
     TwissP: p.TwissP | None = None
     ParticleP: p.ParticleP | None = None
     ApertureP: p.ApertureP | None = None
+    BoreP: p.BoreP | None = None
     ControlP: p.ControlP | None = None
     MetaP: p.MetaP | None = None
     BodyShiftP: p.BodyShiftP | None = None
