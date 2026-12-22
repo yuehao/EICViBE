@@ -4210,6 +4210,11 @@
       ],
       "title": "Engine"
      },
+     "extraction_time": {
+      "description": "s from the ramp's start to extraction",
+      "title": "Extraction Time",
+      "type": "number"
+     },
      "extraction_turn": {
       "description": "Turns from the ramp's start to extraction",
       "title": "Extraction Turn",
@@ -4218,6 +4223,11 @@
      "flattop": {
       "description": "s at the extraction energy before extraction",
       "title": "Flattop",
+      "type": "number"
+     },
+     "flattop_time": {
+      "description": "s from the ramp's start to the flattop, its turns added up",
+      "title": "Flattop Time",
       "type": "number"
      },
      "flattop_turn": {
@@ -4230,7 +4240,7 @@
       "type": "string"
      },
      "period": {
-      "description": "s, a turn",
+      "description": "s, a turn at injection (turns shorten as a beam below c speeds up)",
       "title": "Period",
       "type": "number"
      },
@@ -4283,6 +4293,8 @@
      "period",
      "flattop_turn",
      "extraction_turn",
+     "flattop_time",
+     "extraction_time",
      "source",
      "program",
      "cycle",

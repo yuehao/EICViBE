@@ -52,8 +52,9 @@ from eicvibe.domain.machine import (
     default_repository,
     describe_machine,
 )
-from eicvibe.geometry.floor import Frame, rotation_y
-from eicvibe.store import FileError, load_lattice, update_names, write_machine
+from eicvibe.domain.machine.generate import NOT_BPMS
+from eicvibe.geometry.floor import Frame, floor_geometry, rotation_y
+from eicvibe.store import FileError, edited, load_lattice, update_names, write_machine
 from eicvibe.store.beams import DeliveredBeam, file_source, write_beam
 from eicvibe.store.device_files import add_bpms, rename_references
 from eicvibe.store.lattice_files import write_lattice
@@ -61,6 +62,7 @@ from eicvibe.store.machine import write_index
 from eicvibe.store.ramps import write_ramp
 from eicvibe.store.recipe import (
     IMPORT_FILE,
+    FloorTie,
     Fork,
     MarkerAfter,
     Place,
@@ -164,14 +166,10 @@ def assemble(
             cavities = [p for p in draft.layout(key).placements if p.kind is ElementKind.RFCAVITY]
             for definition in {p.definition.id for p in cavities}:
                 builder.update_element(definition, RFP={"voltage": source.rf_voltage / len(cavities)})
-    names = [e.name for e in draft.elements]
-    for pattern, groups in recipe.elements.items():
-        matched = fnmatch.filter(names, pattern)
-        if not matched:
-            raise ValueError(f"{IMPORT_FILE}: elements: {pattern!r} matches no element")
-        for name in matched:
-            builder.update_element(name, **groups)
+    correct(builder, draft, recipe.elements)
     lattice = builder.build()
+    if recipe.floor is not None:
+        lattice = _floor_from(builder, lattice, recipe.floor)
 
     notes = tuple(note for result in imports.values() for note in result.notes)
     read = {key: (designs / s.file).resolve() for key, s in recipe.branches.items()}
@@ -182,6 +180,68 @@ def assemble(
     if pre is None:
         return Assembled(lattice, notes, read, madx)
     return Assembled(lattice, notes + pre.notes, read | pre.files, madx, MappingProxyType(pre.names))
+
+
+def correct(
+    builder: LatticeBuilder, lattice: Lattice, elements: Mapping[str, Mapping], where: str = ""
+) -> None:
+    """Change the element definitions of ``lattice`` (in ``builder``) as ``elements`` says: by name or
+    pattern, the groups (or ``length``, ``tags``) to set. ``where``: the recipe's section, for errors."""
+    names = [e.name for e in lattice.elements]
+    for pattern, groups in elements.items():
+        matched = fnmatch.filter(names, pattern)
+        if not matched:
+            raise ValueError(f"{IMPORT_FILE}: {where or 'elements'}: {pattern!r} matches no element")
+        for name in matched:
+            builder.update_element(name, **groups)
+
+
+def on_floor(lattice: Lattice, recipe: Recipe) -> Lattice:
+    """``lattice`` placed on the floor again as the recipe says (``floor``), after its lengths changed."""
+    if recipe.floor is None:
+        return lattice
+    return _floor_from(LatticeBuilder.from_lattice(lattice), lattice, recipe.floor)
+
+
+def _floor_from(builder: LatticeBuilder, lattice: Lattice, floor: str | FloorTie) -> Lattice:
+    """The lattice with its first branch's start placed as the recipe's ``floor`` says: back from a
+    branch through the forks, so that the branch stays where its design file puts it (a ring, when a
+    line to it changes); or so that an element's exit is where a :class:`FloorTie` says."""
+    root = lattice.branch(lattice.root_branch)
+    if isinstance(floor, FloorTie):
+        start = _tied_start(lattice, floor)
+    else:
+        if floor not in {b.name for b in lattice.branches}:
+            raise ValueError(f"{IMPORT_FILE}: floor: no branch {floor!r}")
+        if root.name == floor:
+            return lattice
+        builder.set_root(floor)
+        start = floor_geometry(builder.build()).branches[root.id].frames[0].entrance
+        builder.set_root(root.name)
+    theta, phi, psi = start.angles
+    x, y, z = (round(v, 9) for v in start.r)
+    placed = {"x": x, "y": y, "z": z, "theta": round(theta, 12), "phi": round(phi, 12), "psi": round(psi, 12)}
+    builder.update_element(lattice.layout(root.name).placements[0].definition.id, FloorP=placed)
+    return builder.build()
+
+
+def _tied_start(lattice: Lattice, tie: FloorTie) -> Frame:
+    """The first branch's start such that the exit of element ``tie.at`` is where ``tie`` says: the
+    machine as it is placed now, moved as one body."""
+    placed = [
+        p for b in lattice.branches for p in lattice.layout(b.id).placements if p.definition.name == tie.at
+    ]
+    if len(placed) != 1:
+        raise ValueError(
+            f"{IMPORT_FILE}: floor: {tie.at!r} "
+            + ("is no element" if not placed else f"is placed {len(placed)} times, not once")
+        )
+    [element] = placed
+    geometry = floor_geometry(lattice)
+    here = geometry.branches[element.branch_id].frames[element.index].exit
+    there = Frame.from_angles((tie.x, tie.y, tie.z), tie.theta, tie.phi, tie.psi)
+    move = there.compose(here.inverse())
+    return move.compose(geometry.branches[lattice.root_branch].frames[0].entrance)
 
 
 def stage_bmad(folder: str | Path, recipe: Recipe | None = None, *, tools=None) -> dict:
@@ -321,20 +381,22 @@ def write_new_machine(
 ) -> list[Path]:
     """Write a machine folder the first time: lattice, naming and device files (:func:`describe`), the
     beams the recipe delivers and its rings' ramps. From then on people edit them, and
-    :func:`update_machine` touches only the lattice files."""
+    :func:`update_machine` touches only the lattice files. All of it is written, or none
+    (:func:`~eicvibe.store.edits.edited`): an import that fails can be run again."""
     folder = Path(folder)
     recipe = recipe or recipe_of(folder)
-    written = write_machine(
-        folder,
-        assembled.lattice,
-        description or describe(assembled, recipe),
-        source=machine_source(assembled),
-    )
-    for beam in delivered_beams(folder, assembled.lattice, recipe):
-        written += write_beam(folder, beam)
-    for ramp in ramps(folder, recipe):
-        written += write_ramp(folder, ramp)
-    return written
+    with edited(folder) as draft:
+        written = write_machine(
+            draft,
+            assembled.lattice,
+            description or describe(assembled, recipe),
+            source=machine_source(assembled),
+        )
+        for beam in delivered_beams(folder, assembled.lattice, recipe):
+            written += write_beam(draft, beam)
+        for ramp in ramps(folder, recipe):
+            written += write_ramp(draft, ramp)
+    return [folder / path.relative_to(draft) for path in written]
 
 
 def update_machine(
@@ -347,18 +409,22 @@ def update_machine(
     files and the provenance in machine.yaml; naming, device, settings and route files are left as
     people edited them, unless ``devices``: then their references follow the renamed occurrences,
     and instruments the import adds become BPMs (:func:`update_devices`).
+
+    All of it is written, or none (:func:`~eicvibe.store.edits.edited`). A FileError says what the new
+    lattice files would leave without its magnet: edit that file for them first, then import again.
     """
     folder = Path(folder)
     old = load_lattice(folder)
     renamed = renamed_occurrences(old, assembled.lattice)
     new = adopt_ids(assembled.lattice, old, renamed)
     changes = diff(old, new)
-    if write and devices:
-        update_devices(folder, old, new, renamed)
     if write:
-        write_index(folder, new, machine_source(assembled))
-        write_lattice(new, folder)
-        update_names(folder)  # the EIC names, by the naming files people keep
+        with edited(folder) as draft:
+            if devices:
+                update_devices(draft, old, new, renamed)
+            write_index(draft, new, machine_source(assembled))
+            write_lattice(new, draft)
+            update_names(draft)  # the EIC names, by the naming files people keep
     return changes
 
 
@@ -391,7 +457,8 @@ def renamed_occurrences(old: Lattice, new: Lattice) -> dict[tuple[str, str], str
 def update_devices(
     folder: str | Path, old: Lattice, new: Lattice, renamed: Mapping[tuple[str, str], str]
 ) -> list[Path]:
-    """Keep the device files on the lattice: references follow ``renamed``, new instruments become BPMs.
+    """Keep the device files on the lattice: references follow ``renamed``, new instruments become BPMs
+    (those tagged as other instruments aside: ``NOT_BPMS``).
 
     Everything else people wrote in the naming and device files stays. Returns the files changed.
     """
@@ -408,6 +475,7 @@ def update_devices(
         for branch in new.branches
         for p in new.layout(branch.name).placements
         if p.kind is ElementKind.INSTRUMENT
+        and not NOT_BPMS & set(p.element.tags)
         and (branch.name, p.name) not in instruments
         and (branch.name, p.name) not in renamed
     ]

@@ -111,7 +111,7 @@ function Status(props: { view: RampView; control: boolean; busy: boolean; reason
             <strong>{formatNumber(Number(cycle.energy) / 1e9, 5)} GeV</strong>
             {state === "ramping" || state === "flattop" ? (
               <span className="muted">
-                turn {turn.toLocaleString()} of {view.extraction_turn.toLocaleString()} · {formatNumber((turn * view.period) * 1e3, 4)} ms
+                turn {turn.toLocaleString()} of {view.extraction_turn.toLocaleString()} · {formatNumber(Number(cycle.time ?? turn * view.period) * 1e3, 4)} ms
               </span>
             ) : null}
           </>
@@ -141,11 +141,11 @@ function Status(props: { view: RampView; control: boolean; busy: boolean; reason
 
 function Programs({ view, scheme }: { view: RampView; scheme: string }) {
   const program = view.program;
-  const ms = view.period * 1e3;
-  const domain: [number, number] = [0, view.extraction_turn * ms];
-  const flattop = view.flattop_turn * ms;
+  // Times are the turns' own, added up: a beam below the speed of light turns faster as it speeds up.
+  const domain: [number, number] = [0, view.extraction_time * 1e3];
+  const flattop = view.flattop_time * 1e3;
   const state = String(view.cycle?.state ?? "");
-  const now = state === "ramping" || state === "flattop" ? Number(view.cycle?.turn ?? 0) * ms : null;
+  const now = state === "ramping" || state === "flattop" ? Number(view.cycle?.time ?? 0) * 1e3 : null;
   // The flattop's label gives way to now's where the two would overlap.
   const near = now !== null && Math.abs(now - flattop) < 0.12 * domain[1];
   const markers: Marker[] = [{ x: flattop, label: near ? undefined : "flattop", ...GREY, dash: [4, 3] }];
@@ -167,14 +167,13 @@ function Programs({ view, scheme }: { view: RampView; scheme: string }) {
 
 function Profile({ view }: { view: RampView }) {
   const e = view.energy as Record<string, number>;
-  const ms = view.period * 1e3;
   const program = view.program;
   const source = view.source as Record<string, unknown>;
   const file = typeof source.path === "string" ? source.path.split("/").pop() : null;
   const rows: [string, string][] = [
     ["energy", `${formatNumber(e.injection! / 1e9, 5)} → ${formatNumber(e.extraction! / 1e9, 5)} GeV`],
     ["linear ramp", `${formatNumber(e.rate! / 1e9, 5)} GeV/s to ${formatNumber(e.linear_end! / 1e9, 5)} GeV, after a smooth start of ${e.smooth_turns} turns`],
-    ["ramp", `${formatNumber(view.flattop_turn * ms, 5)} ms, ${view.flattop_turn.toLocaleString()} turns`],
+    ["ramp", `${formatNumber(view.flattop_time * 1e3, 5)} ms, ${view.flattop_turn.toLocaleString()} turns`],
     ["flattop", `${formatNumber(view.flattop * 1e3, 4)} ms; extraction at turn ${view.extraction_turn.toLocaleString()}`],
     ["RF voltage", `${formatNumber(program.voltage[0]!, 4)} → ${formatNumber(Math.max(...program.voltage), 4)} MV`],
     ["synchronous phase", `up to ${formatNumber(Math.max(...program.phase), 3)} degrees`],
@@ -201,7 +200,6 @@ function Profile({ view }: { view: RampView }) {
 }
 
 function Ramps({ view, machine }: { view: RampView; machine: MachineEntry | null }) {
-  const ms = view.period * 1e3;
   return (
     <div>
       <h3>Ramps of this run</h3>
@@ -246,7 +244,7 @@ function Ramps({ view, machine }: { view: RampView; machine: MachineEntry | null
                 </td>
                 {r.extracted == null ? (
                   <td colSpan={6} className="muted">
-                    {r.flattop != null ? "at the flattop" : "ramping"}: the ramp and the flattop take {formatNumber(view.extraction_turn * ms, 4)} ms
+                    {r.flattop != null ? "at the flattop" : "ramping"}: the ramp and the flattop take {formatNumber(view.extraction_time * 1e3, 4)} ms
                   </td>
                 ) : (
                   <>

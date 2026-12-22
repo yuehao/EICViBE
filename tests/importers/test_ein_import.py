@@ -4,6 +4,7 @@ virtual accelerator project (not in this repository)."""
 import json
 import math
 import os
+import re
 from pathlib import Path
 
 import numpy as np
@@ -100,13 +101,13 @@ def test_branches_and_connections(ein):
     assert lattice.branch(lattice.root_branch).name == "ltr"
     assert connections(lattice) == {
         ("prj", "ltr"): (None, "entrance"),  # the preinjector ends where the LTR starts
-        ("prj", "prj_gun"): ("prj-d144", "entrance"),  # the gun dipole, reversed
-        ("prj", "prj_spin"): ("prj-spk856", "entrance"),  # the spin kicker, pulsed
+        ("prj", "prj_gun"): ("pre-d144", "entrance"),  # the gun dipole, reversed
+        ("prj", "prj_spin"): ("pre-spk856", "entrance"),  # the spin kicker, pulsed
         ("ltr", "itl"): (None, "entrance"),
         ("itl", "bar"): ("septum", "exit"),
         ("bar", "etl"): ("extraction_offset", "entrance"),  # the patch the ETL starts with
         ("etl", "ltr"): ("ltr_mark_p2", "exit"),
-        ("ltr", "rcs"): ("mar.sep_2", "exit"),  # the staged RCS spells its injection point MAR.SEP
+        ("ltr", "rcs"): ("mar_sep_2", "exit"),  # the marker after MQA_US, the injection septum
         ("rcs", "rte"): (None, "entrance"),
     }
     shared = {c.name: c for c in lattice.shared_components}
@@ -119,44 +120,79 @@ def test_branches_and_connections(ein):
     assert lattice.diagnose() == ()
 
 
-def test_the_40_cell_rcs_is_the_default_pinned_at_injection(ein):
+def test_the_40_cell_rcs_is_the_default_at_injection(ein):
     rcs = ein.lattice.layout("rcs")
-    assert rcs.length == pytest.approx(1506.933944, abs=1e-6)
-    assert rcs.placements[0].element.ReferenceP.pc_ref == pytest.approx(0.75e9, rel=1e-6)
+    assert rcs.length == pytest.approx(1509.153069, abs=1e-6)  # RCS9GeV40CellV3, h = 2976
+    assert rcs.placements[0].element.ReferenceP.pc_ref == pytest.approx(0.75e9, rel=1e-6)  # the file's
     voltages = [p.element.RFP.voltage for p in rcs.placements if p.kind.value == "RFCavity"]
-    assert sum(voltages) == pytest.approx(1.69758e6)
+    assert voltages == pytest.approx([1.69758e6 / 2] * 2)  # the RF program's at t = 0, over its two
     extraction = next(e for e in ein.lattice.forks if ein.lattice.branch(e.to_branch).name == "rte")
-    assert extraction.s_from == pytest.approx(843.2502, abs=1e-4)  # the marker after ES.PIP03
+    assert extraction.s_from == pytest.approx(845.4694, abs=1e-4)  # the marker after ES_PIP03
 
 
-def test_the_rcs_file_energy_can_be_kept_and_rcsv5s1_can_replace_it(tmp_path):
-    """The recipe, edited: the RCS file's own energy, and the earlier route notebook's RCS (RCSV5S1)."""
+def test_the_rcs_files_voltage_can_be_kept_and_rcsv5s1_can_replace_it(tmp_path):
+    """The recipe, edited: the RCS file's own voltage at another energy, and the earlier route notebook's
+    RCS (RCSV5S1)."""
     text = (MACHINE / IMPORT_FILE).read_text()
-    kept = fresh(
-        tmp_path / "kept", text.replace("    energy: 0.75e9\n", "").replace("    rf_voltage: 1.69758e6\n", "")
-    )
+    kept = fresh(tmp_path / "kept", text.replace("    rf_voltage: 1.69758e6\n", "    energy: 9.0e9\n"))
     rcs = assemble(kept).lattice.layout("rcs")
     assert rcs.placements[0].element.ReferenceP.pc_ref == pytest.approx(9e9, rel=1e-8)
-    other = text.replace("EICVIBE_lattice/madx/RCS9GeV40CellV1.madx", "einlattices/RCS/RCSV5S1.madx")
-    other = other.replace("{marker_after: es.pip03}", "{marker_after: es_pip03}")
+    voltages = [p.element.RFP.voltage for p in rcs.placements if p.kind.value == "RFCavity"]
+    assert voltages == pytest.approx([1.12e6, 1.12e6])  # the file's placeholder
+    other = text.replace("einlattices/RCS9GeV/RCS9GeV40CellV3.madx", "einlattices/RCS/RCSV5S1.madx")
     lattice = assemble(fresh(tmp_path / "v5s1", other)).lattice
     injection = next(e for e in lattice.forks if lattice.branch(e.to_branch).name == "rcs")
     assert injection.s_to == pytest.approx(2.518)  # the marker after MQA_US, spelled MAR_SEP in this file
     assert lattice.layout("rcs").length == pytest.approx(1507.014835, abs=1e-6)
 
 
-def test_duplicated_sections_are_cut(ein):
+def test_the_ltr_ends_at_the_injection_patch_and_the_rtes_repeat_of_the_rcs_is_cut(ein):
     ltr, rte = ein.lattice.layout("ltr"), ein.lattice.layout("rte")
-    assert [p.name for p in ltr.placements[-2:]] == ["mar.inj", "fork_ltr_to_rcs"]
-    assert ltr.length == pytest.approx(63.684163, abs=1e-6)
-    assert "mar.sep" not in {p.name for p in rte.placements}
-    assert rte.placements[1].name.startswith("el.pat__t")
+    assert [p.name for p in ltr.placements[-3:]] == ["ltr_pat01__t", "ltr_pat01__y", "fork_ltr_to_rcs"]
+    assert ltr.length == pytest.approx(63.684014, abs=1e-6)
+    assert "mar_sep" not in {p.name for p in rte.placements}
+    assert rte.placements[1].name.startswith("el_pat__t")
+
+
+def test_the_rte_runs_from_the_extraction_septa_to_the_esrs_injection_and_has_14_bpms(ein, recipe):
+    # The RTE's 261218 release, at 9 GeV, cut where it leaves the RCS's straight and where it lands on
+    # the ESR's orbit past the ESR's injection septa.
+    rte = ein.lattice.layout("rte")
+    names = [p.name for p in rte.placements]
+    assert names[-2:] == ["esr_pat_inj__t", "esr_pat_inj__y"]
+    # Tao has 157.673479 m from MAR_SEP to ESR_PAT_INJ, with its patches 9.84e-5 m long (ours have none).
+    assert rte.length == pytest.approx(157.673381, abs=1e-6)
+    assert rte.placements[0].element.ReferenceP.pc_ref == pytest.approx(9e9)
+    # Its file's monitors: 14 BPMs (BPM15 is lost in it), current monitors, flags and collimators.
+    instruments = {p.name: set(p.element.tags) for p in rte.placements if p.kind.value == "Instrument"}
+    assert len(instruments) == 14 + 2 + 8 + 5
+    placed = [ein.lattice.placement(b.occurrence) for b in describe(ein, recipe).bpms]
+    assert [p.name for p in placed if p.branch_id == rte.id] == [f"bpm{i:02d}" for i in range(1, 15)]
+    assert instruments["coll01e"] == {"COLLIMATOR"} and instruments["cur02"] == {"CURRENT_MONITOR"}
+    assert instruments["flag08"] == {"SCREEN"}
+    # Its 0.71 m quadrupoles, its 27 MIT Bates quadrupoles and its dipoles and septa.
+    kinds = [(p.kind.value, round(p.length, 3)) for p in rte.placements]
+    assert kinds.count(("Quadrupole", 0.71)) == 17 and kinds.count(("Quadrupole", 0.3)) == 27
+    assert [p.name for p in rte.placements if p.kind.value == "Bend"] == [
+        "el_sep01",
+        "el_sep02",
+        "rte_dip01",
+        "rte_dip02",
+        "rte_dip03",
+        "esr_il_sep01",
+        "esr_il_sep02",
+    ]
 
 
 def test_ltr_starts_with_the_preinjector_beam(ein):
+    from eicvibe.geometry import floor_geometry
+
     start = ein.lattice.layout("ltr").placements[0].element
     assert (start.TwissP.beta_a, start.TwissP.beta_b, start.TwissP.etap_x) == (9.06696, 20.3877, -0.011)
-    assert start.FloorP.theta == pytest.approx(0.157101307179585)
+    # Its heading is beam_pre_inj.bmad's in the RCS's frame (the floor's is the RTE survey's).
+    geometry = floor_geometry(ein.lattice)
+    rcs, ltr = (geometry.branches[ein.lattice.layout(n).id].frames[0].entrance for n in ("rcs", "ltr"))
+    assert rcs.inverse().compose(ltr).angles[0] == pytest.approx(0.157101307179585)
     assert start.ReferenceP.species_ref == "electron"
 
 
@@ -165,10 +201,10 @@ def test_the_ltr_keeps_its_names_its_bpms_and_its_injection_angle(ein):
     ltr = ein.lattice.layout("ltr").placements
     kinds = {p.name: p.kind.value for p in ltr}
     assert kinds["ltr_qua01"] == "Quadrupole" and kinds["ltr_cor12"] == "Kicker"
-    assert [p.name for p in ltr if p.kind.value == "Instrument"] == [f"ltr_bpm{i:02d}" for i in range(1, 16)]
+    assert [p.name for p in ltr if p.kind.value == "Instrument"] == [f"ltr_bpm{i:02d}" for i in range(1, 18)]
     assert not [p.name for p in ltr if "_l10" in p.name]  # no names of Bmad's superposition slaves
-    # A particle launched on the LTR's axis meets the RCS where Bmad's design has it: 30.9 mm inside,
-    # heading out at 4.39 mrad, for the injection kicker to put on the axis.
+    # A particle launched on the LTR's axis meets the RCS where Bmad's design has it: 34.6 mm inside,
+    # heading out at 4.92 mrad, for the injection kicker to put on the axis.
     xsuite = pytest.importorskip("eicvibe.engines.xsuite")
     from eicvibe.engines.contracts import Options
 
@@ -176,8 +212,8 @@ def test_the_ltr_keeps_its_names_its_bpms_and_its_injection_angle(ein):
         xsuite.XsuiteEngine().open(ein.lattice, "ltr").track_beam(np.zeros((1, 6)), 1, (), Options()).final
     )
     assert final[0, :2] == pytest.approx(
-        [-3.090030e-2, 4.391291e-3], abs=1e-8
-    )  # Tao: -3.090030e-2, 4.391291e-3
+        [-3.463042e-2, 4.924294e-3], abs=1e-8
+    )  # Tao: -3.46304199e-2, 4.92429441e-3
 
 
 def test_registry_covers_every_branch_and_the_septum_once(ein, recipe):
@@ -214,9 +250,9 @@ def test_every_ein_element_has_an_eic_name(ein, recipe):
         for p in lattice.layout("ltr").placements
         if registry.slot_of(p.id)
     }
-    assert names["ltr_qua01"] == "ltr-q1:1" and names["ltr_qua02"] == "ltr-q1:2"  # one metre, two quads
-    assert names["ltr_qua08"] == "ltr-q6"
-    assert names["ltr_bpm01"] == "ltr-b1" and names["ltr_bpm05"] == "ltr-b18"
+    assert names["ltr_qua05"] == "ltr-q7:1" and names["ltr_qua06"] == "ltr-q7:2"  # one metre, two quads
+    assert names["ltr_qua01"] == "ltr-q1" and names["ltr_qua08"] == "ltr-q37:2"
+    assert names["ltr_bpm01"] == "ltr-b2" and names["ltr_bpm06"] == "ltr-b18"
     assert registry.slot_of(lattice.placement("iseptum", branch="itl").id).name == "bar-sptm18"  # one magnet
     assert not [p for p in registry.naming_problems(repository(recipe)) if "signal" not in p]
 
@@ -226,7 +262,7 @@ def test_temporary_names_can_change_without_changing_devices(ein, recipe):
     areas = recipe.devices.areas | {"rcs": "rcb", "bar": "ba"}
     renamed = registry_of(ein, recipe, areas=areas)
     assert [d.id for d in renamed.devices] == [d.id for d in temporary.devices]
-    assert {d.name.split("-")[0] for d in renamed.devices} == {"prj", "ltr", "itl", "ba", "etl", "rcb", "rte"}
+    assert {d.name.split("-")[0] for d in renamed.devices} == {"pre", "ltr", "itl", "ba", "etl", "rcb", "rte"}
     edited = Recipe.model_validate(
         recipe.model_dump(by_alias=True) | {"devices": recipe.devices.model_dump() | {"areas": areas}}
     )
@@ -245,7 +281,7 @@ def test_a_new_machine_folder_holds_the_lattice_devices_and_beams(ein, recipe, t
     assert [d.name for d in machine.registry.devices] == [d.name for d in registry.devices]
     assert [c.name for c in machine.registry.channels] == [c.name for c in registry.channels]
     ltr = (folder / "lattice" / "ltr.yaml").read_text()
-    assert "{name: ltr_qua01, eic: ltr-q1:1, element: ltr.ltr_qua01, id: occ_" in ltr
+    assert "{name: ltr_qua01, eic: ltr-q1, element: ltr.ltr_qua01, id: occ_" in ltr
     assert machine.source["madx"].startswith("MAD-X") and len(machine.source["files"]) == 11  # 4: preinjector
     assert list(machine.beams) == ["ltr"] and machine.beams["ltr"].charge == 1.7e-9  # what it delivers
     assert not (folder / "settings").exists() or not list((folder / "settings").iterdir())  # no BAR mode
@@ -265,13 +301,14 @@ def test_importing_again_keeps_identities_and_shows_what_changed(ein, tmp_path):
     text = ltr.read_text()
     old = "ltr.ltr_qua01: {kind: Quadrupole, length: 0.3, MagneticMultipoleP: {Kn1: "
     assert old in text
-    ltr.write_text(text.replace(old, old + "1"))  # someone edited a strength in the lattice files
+    edited = re.sub(re.escape(old) + r"[-+0-9.e]+", old + "1.5", text, count=1)
+    ltr.write_text(edited)  # someone edited a strength in the lattice files
     changes = update_machine(folder, ein)
     assert [(c.entity, c.field) for c in changes] == [("element", "MagneticMultipoleP.Kn1")]
     power = (folder / "devices" / "power.yaml").read_text()
     update_machine(folder, ein, write=True)  # the design files win
     assert load_machine(folder).lattice == name_ids(ein.lattice)
-    assert "eic: ltr-q1:1" in ltr.read_text()  # the import writes the EIC names too
+    assert "eic: ltr-q1," in ltr.read_text()  # the import writes the EIC names too
     assert (folder / "devices" / "power.yaml").read_text() == power  # devices are not touched
 
 
@@ -280,10 +317,35 @@ def test_assembly_is_reproducible(ein):
 
 
 def test_the_machine_folder_is_what_its_recipe_makes(ein):
-    """The folder's lattice files differ from a fresh import only by the matched strengths (ADR 0018: a
-    fresh match from the design files' strengths finds another solution for the LTR's merge)."""
+    """The folder's lattice files differ from an import not matched only by the matched strengths and
+    match step p1's change: the LTR's first drift, and the line's start on the floor it moves."""
     changes = update_machine(MACHINE, ein)
-    assert {c.field for c in changes} <= {"MagneticMultipoleP.Kn1"}
+    folder = load_lattice(MACHINE)  # the changes name the folder's ids
+    lengths = {(folder.element(c.id).name, c.old, c.new) for c in changes if c.field == "length"}
+    assert lengths == {("ltr.dr001", 1.106641, 0.82)}  # the folder's, the import's
+    assert {c.field for c in changes} <= {"MagneticMultipoleP.Kn1", "length", "FloorP.x", "FloorP.z"}
+
+
+def test_the_gun_area_stays_where_the_survey_before_put_it(ein):
+    """The preinjector's last drift is what its survey's floor gives (5 cm, not its padded 34.3 cm) and the
+    LTR's first drift 28.66 cm longer (EIN/studies/ltr_drift_9d6d948): the cathode where survey 2052M1006
+    has it along the linac, relative to the RCS. Only the LTR's quadrupoles before P1 are matched again:
+    ltr_qua02 turns focusing, its supply wired so."""
+    from eicvibe.geometry import floor_geometry
+
+    lattice = load_lattice(MACHINE)
+    length = {e.name: e.length for e in lattice.elements}
+    assert length["prj.pre-dt7647"] == 0.05 and length["ltr.dr001"] == 1.106641
+    imported = {e.name: e.length for e in ein.lattice.elements}  # the recipe's elements, the match not yet
+    assert imported["prj.pre-dt7647"] == 0.05 and imported["ltr.dr001"] == 0.82
+    geometry = floor_geometry(lattice)
+    rcs, ltr = (geometry.branches[lattice.layout(n).id].frames[0].entrance for n in ("rcs", "ltr"))
+    start = rcs.inverse().compose(ltr)  # in the RCS's frame (the floor's is the RTE survey's)
+    assert (start.r[0], start.r[2]) == pytest.approx((-9.331390, -60.727120), abs=1e-6)  # 28.66 cm back
+    quad = lattice.placement("ltr_qua02", branch="ltr").element.MagneticMultipoleP.Kn1
+    assert quad > 0.5
+    # The one supply its design exceeds; ltr_qua02's is wired for it.
+    assert [p.split(":")[1].strip() for p in check_machine(MACHINE)] == ["prj/pre-q1166"]
 
 
 def test_the_floor_plan_closes_through_the_one_septum(ein, recipe):
@@ -294,6 +356,26 @@ def test_the_floor_plan_closes_through_the_one_septum(ein, recipe):
     assert all(b.placed_by or b.branch == lattice.root_branch for b in geometry.branches.values())
     [closure] = geometry.closures  # the loop LTR -> ITL -> BAR -> ETL -> LTR
     assert closure.position_error < 1e-9 and closure.angle_error < 1e-9
+
+    # The floor is the RTE designers' 80-cell survey's (the recipe's floor): the RTE ends at the ESR's
+    # injection where it has it, along the ESR's injection straight, and starts at our RCS's septum where
+    # it has its MAR_SEP (Tao, 5 decimals): the RCS goes where the RTE needs it.
+    def exit_of(branch, test):
+        [k] = [k for k, p in enumerate(lattice.layout(branch).placements) if test(p)]
+        return geometry.branches[lattice.layout(branch).id].frames[k].exit
+
+    end = exit_of("rte", lambda p: p.definition.name == "rte.esr_pat_inj__y")
+    assert end.r == pytest.approx((-298.2332, 0.0, 507.85508), abs=1e-8)
+    assert end.angles == pytest.approx((-2 * math.pi / 3, 0.0, 0.0), abs=1e-11)
+    sep = exit_of("rcs", lambda p: p.definition.name == "rcs.mar_sep" and 840 < p.s_exit < 846)
+    assert math.hypot(sep.r[0] + 178.61748, sep.r[2] - 610.28963) < 1e-5
+    # Relative to the RCS, the LTR starts where it must to land on it, 13.9 cm aside of where the line
+    # before (with its dogleg) started.
+    rcs, ltr = (geometry.branches[lattice.layout(n).id].frames[0].entrance for n in ("rcs", "ltr"))
+    start = rcs.inverse().compose(ltr)
+    assert (start.r[0], start.r[2], start.angles[0]) == pytest.approx(
+        (-9.286544, -60.444009, 0.157101307), abs=1e-6
+    )
 
     def frames(name, branch):
         placed = lattice.placement(name, branch=branch)
@@ -430,9 +512,9 @@ def test_ring_magnets_are_strung_by_family_and_line_magnets_powered_alone(ein, r
     }
     # Bends included, only the shared magnets' undriven traversals are never set: the septum's stored-beam
     # one, the gun dipole's reversed one and the spin kicker's while it is off.
-    assert unpowered == {"septum", "prj-d144", "prj-spk856"}
+    assert unpowered == {"septum", "pre-d144", "pre-spk856"}
     dipoles = next(c for c in registry.circuits if c.name == "rcs.b0")
-    assert len(dipoles.magnets) == 156 and registry.setting_of(dipoles.id).name == "rcs-dh111-ps:sp"
+    assert len(dipoles.magnets) == 156 and registry.setting_of(dipoles.id).name == "rcs-dh112-ps:sp"
     # Strings join magnets of one length and design strength; in the BAR and RCS these are the lattice
     # families: the main, weak and "orig" dipoles differ in strength, so they are three strings.
     strings = sorted((c.name, len(c.magnets)) for c in registry.circuits if c.series)
@@ -463,8 +545,15 @@ def test_once_matched_the_bar_is_transparent_and_both_routes_land_matched(ein, r
     assert "NOT MATCHED" not in report and "left where itl lands" in report
     for branch, path in files.items():
         changed = [b for b, a in zip(before[branch], path.read_text().splitlines(), strict=True) if a != b]
-        assert changed and all("Kn1: " in line for line in changed)  # only quadrupoles' strengths
-    assert check_machine(folder) == []
+        # Only quadrupoles' strengths, and match step p1's drift with the line's start it moves back.
+        p1 = ("ltr.dr001:", "FloorP:") if branch == "ltr" else ()
+        assert changed and all("Kn1: " in line or line.strip().startswith(p1) for line in changed)
+    assert len(re.findall(r"ltr\.dr001: \{kind: Drift, length: 1\.106641\}", files["ltr"].read_text())) == 1
+    # Step p1 turns ltr_qua02 focusing: its supply, made for the design's defocusing strength, is people's
+    # to wire again; its drift moves LTR elements into the next metre of their EIC names (`eicvibe build`).
+    problems = check_machine(folder)
+    assert sorted(p.split(":")[0] for p in problems) == ["names", "power"]
+    assert any(p.startswith("power: ltr/ltr_qua02: ltr_qua02 needs -") for p in problems)
     lattice = load_lattice(folder)
 
     # Transparent: from P2 on the beam has the same optics through the BAR as past it, and it lands

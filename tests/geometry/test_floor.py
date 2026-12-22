@@ -31,6 +31,18 @@ def test_frame_angles_round_trip():
     assert frame.compose(frame.inverse()).r == pytest.approx((0.0, 0.0, 0.0), abs=1e-12)
 
 
+def test_the_angle_between_frames_is_exact_near_zero_wherever_they_point():
+    from eicvibe.geometry.floor import _angle_between
+
+    for heading in (0.0, 1.090109025765, -2.0943951023931953):
+        a = Frame.from_angles((0.0, 0.0, 0.0), heading, 0.01, -0.02)
+        for small in (0.0, 1e-12, 3e-9, 0.5):
+            b = Frame.from_angles((0.0, 0.0, 0.0), heading + small, 0.01, -0.02)
+            assert _angle_between(a.w, b.w) == pytest.approx(small, rel=1e-6, abs=2e-15)
+    quarter = Frame.from_angles((0.0, 0.0, 0.0), math.pi / 2)
+    assert _angle_between(Frame().w, quarter.w) == pytest.approx(math.pi / 2)
+
+
 def test_forks_place_branches_and_report_closures():
     b = LatticeBuilder("forks", ids=SequentialIds())
     b.define("BEG", "BeginningEle", FloorP={"x": 1.0, "z": 2.0, "theta": 0.5})

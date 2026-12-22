@@ -1,6 +1,6 @@
 # ADR 0002: MAD-X import through cpymad
 
-Status: proposed (2026-10-06). Scope: `eicvibe.importers.madx`. Depends on ADR 0001.
+Status: proposed (2026-10-06). Scope: `eicvibe.importers.madx`. Depends on ADR 0001. Amended by ADR 0023 (2026-11-12): a line's cavities get `dE_ref: 0`, MAD-X keeping the BEAM's reference energy along a sequence.
 
 ## Decision
 

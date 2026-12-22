@@ -6,6 +6,7 @@
     eicvibe-virtual route MACHINE --route bar --out runs/bar-route [--mode MODE] [--shots N] [--rate 2]
                     [--errors errors.yaml]
     eicvibe-virtual route LATTICE --through ltr,rcs --out runs/direct
+    eicvibe-virtual task MACHINE [NAME] [--runs runs]   a commissioning task, tasks/<name>.yaml (none: list)
     eicvibe-virtual show runs/bar1 [--turns 1024]
     eicvibe-virtual export runs/bar1 acquisition.h5 [--start TURN] [--turns 1024] [--format sdds]
 
@@ -269,6 +270,35 @@ def route(args: argparse.Namespace) -> None:
     print(f"stopped at shot {run.shot}; read it with: eicvibe-virtual show {args.out}")
 
 
+def task(args: argparse.Namespace) -> None:
+    """Run a commissioning task (ADR 0021), or list them."""
+    from eicvibe.store.tasks import read_task, task_names
+
+    from .tasks import run_task
+
+    if args.name is None:
+        for name in task_names(args.machine):
+            found = read_task(args.machine, name)
+            print(f"{name}: {found.kind}" + (f", {found.description}" if found.description else ""))
+        return
+    started = time.monotonic()
+    done = run_task(args.machine, args.name, args.runs)
+    history = done.history
+    first, end = history.span()
+    took = time.monotonic() - started
+    print(f"{args.name}: {end} {history.info.unit}s in {took:.0f} s; its run: {done.directory}")
+    for event in history.events():
+        if event["kind"] in ("inject", "extract", "ramp", "flattop", "loss", "error"):
+            detail = {
+                k: v for k, v in event.items() if k in ("particles", "left", "remaining", "energy", "into")
+            }
+            print(f"  turn {event['turn']}: {event['kind']} {detail}")
+    for path in done.exports:
+        print(f"  wrote {path}")
+    for branch, beam in done.outputs.items():
+        print(f"  hands on {len(beam.particles)} particles ({beam.charge * 1e9:.3g} nC) to {branch}")
+
+
 def show(args: argparse.Namespace) -> None:
     history = BpmHistory.open(args.run)
     info = history.info
@@ -437,6 +467,13 @@ def main(argv: list[str] | None = None) -> None:
         "--format", choices=("hdf5", "sdds"), default=None, help="default: SDDS for a .sdds file, else HDF5"
     )
     e.set_defaults(handler=export)
+    t = commands.add_parser("task", help="run a commissioning task of a machine folder (tasks/<name>.yaml)")
+    t.add_argument("machine", type=Path, help="the machine folder")
+    t.add_argument("name", nargs="?", default=None, help="the task; none: list the folder's tasks")
+    t.add_argument(
+        "--runs", type=Path, default=Path("runs"), help="where its run's folder goes: RUNS/NAME/TIME"
+    )
+    t.set_defaults(handler=task)
     args = parser.parse_args(argv)
     args.handler(args)
 

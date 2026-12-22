@@ -1014,19 +1014,16 @@ class VirtualAccelerator:
     def ramp(self, machine_id: str, samples: int = 241) -> dict[str, Any]:
         """A ring's ramp (ADR 0013): its profile and its programs (sampled in time over the ramp and the
         flattop), where the ring is in it, what keeps it from ramping now, and the ramps of its run."""
-        from eicvibe.domain.machine.ramps import ramp_period
-        from eicvibe.engines.convert import reference
+        from eicvibe.domain.machine.ramps import ramp_timing
 
         instance = self._instance(machine_id)
         spec = instance.spec
         profile = self.source.ramps.get(spec.target) if spec.kind == "ring" else None
         if profile is None:
             raise KeyError(f"{machine_id} has no ramp profile")
-        lattice = self.source.lattice
-        period = ramp_period(profile, lattice)
-        mass = reference("va", lattice, lattice.layout(spec.target).id)["mass"]
-        flattop, extraction = profile.ramp_turns(period), profile.extraction_turn(period)
-        rows = [profile.at(extraction * k / (samples - 1), period, mass) for k in range(samples)]
+        timing = ramp_timing(profile, self.source.lattice)
+        end = timing.extraction_time
+        rows = [timing.at_time(end * k / (samples - 1)) for k in range(samples)]
         run = instance.run if instance.state == "running" else None
         if run is None:
             refusal = f"{machine_id} is {instance.state}: start it to ramp"
@@ -1040,12 +1037,14 @@ class VirtualAccelerator:
             "porch": profile.porch,
             "flattop": profile.flattop,
             "cycle_time": profile.cycle,
-            "period": period,
-            "flattop_turn": flattop,
-            "extraction_turn": extraction,
+            "period": timing.period(profile.energy.injection),
+            "flattop_turn": timing.flattop_turn,
+            "extraction_turn": timing.extraction_turn,
+            "flattop_time": timing.flattop_time,
+            "extraction_time": end,
             "source": profile.source,
             "program": {
-                "time": [extraction * k / (samples - 1) * period * 1e3 for k in range(samples)],
+                "time": [r["time"] * 1e3 for r in rows],
                 "energy": [r["energy"] / 1e9 for r in rows],
                 "voltage": [r["voltage"] / 1e6 for r in rows],
                 "phase": [math.degrees(r["phase"]) for r in rows],

@@ -206,19 +206,25 @@ class AtStretch(_Model):
     at: str
 
 
+Optic = Literal["beta_x", "alpha_x", "beta_y", "alpha_y", "eta_x", "etap_x"]
+
+
 class MatchTarget(_Model):
     """What a stretch must end with: another stretch's optics at a point (beta, alpha, the horizontal
-    dispersion and its slope), or the periodic optics of the ring its route enters next, where it
-    lands (``periodic``: which of them)."""
+    dispersion and its slope), the periodic optics of the ring its route enters next, where it lands
+    (``periodic``: which of them), or the optics it ended with before its step changed the lattice
+    (``unchanged``: which of them)."""
 
     stretch: str | None = None
     at: str | None = None
-    periodic: tuple[Literal["beta_x", "alpha_x", "beta_y", "alpha_y", "eta_x", "etap_x"], ...] | None = None
+    periodic: tuple[Optic, ...] | None = None
+    unchanged: tuple[Optic, ...] | None = None
 
     @model_validator(mode="after")
     def _one_kind(self):
-        if (self.periodic is None) == (self.stretch is None) or (self.stretch is None) != (self.at is None):
-            raise ValueError("a target is {stretch, at} or {periodic: [...]}")
+        kinds = (self.stretch is not None, self.periodic is not None, self.unchanged is not None)
+        if sum(kinds) != 1 or (self.stretch is None) != (self.at is None):
+            raise ValueError("a target is {stretch, at}, {periodic: [...]} or {unchanged: [...]}")
         return self
 
 
@@ -242,14 +248,20 @@ class MatchStretch(_Model):
 
 
 class MatchStep(_Model):
-    """Quadrupoles varied together so that stretches meet their targets."""
+    """Quadrupoles varied together so that stretches meet their targets; first, changes to the lattice
+    the steps before did not see (``elements``, as the recipe's own), which stay."""
 
     name: str
+    elements: dict[str, dict[str, Any]] = Field(
+        default_factory=dict,
+        description="Changes to element definitions (a name may be a pattern) before the step matches",
+    )
     vary: tuple[str | dict[Literal["stretch"], str], ...] = Field(
         description="Quadrupoles: branch/name (a pattern), or {stretch: NAME}: every one inside it"
     )
     stretches: tuple[MatchStretch, ...]
     beta_limit: PositiveFloat | None = Field(None, description="The largest beta in any of its stretches, m")
+    keep_signs: bool | None = Field(None, description="In place of the match's keep_signs, for this step")
 
 
 class BetaLimit(_Model):
@@ -324,6 +336,19 @@ class Magnets(_Model):
     rules: tuple[MagnetRule, ...]
 
 
+class FloorTie(_Model):
+    """Where one element's exit is on the floor, in a frame of the recipe's choosing (a survey's): the
+    machine is moved as one body to put it there. Lines that change before it move only their starts."""
+
+    at: str = Field(description="The element, by name, placed once in the machine")
+    x: float = Field(0.0, description="m")
+    y: float = Field(0.0, description="m")
+    z: float = Field(0.0, description="m")
+    theta: float = Field(0.0, description="rad, about y (Bmad's)")
+    phi: float = Field(0.0, description="rad")
+    psi: float = Field(0.0, description="rad")
+
+
 class Recipe(_Model):
     """A machine folder's ``import.yaml``."""
 
@@ -331,6 +356,13 @@ class Recipe(_Model):
     name: str
     designs: str = Field(".", description="The design files' folder, from the recipe's")
     branches: Annotated[dict[str, BranchSource], Field(min_length=1)]
+    floor: str | FloorTie | None = Field(
+        None,
+        description="Where the machine is on the floor: a branch that stays where its design file puts "
+        "it (the first branch's start is placed back from it through the connections), or an element's "
+        "exit at a given place (the machine moved as one body to put it there). By default the first "
+        "branch's start is where its initial file puts it",
+    )
     preinjector: Preinjector | None = None
     connections: tuple[Connection, ...] = ()
     elements: dict[str, dict[str, Any]] = Field(default_factory=dict)

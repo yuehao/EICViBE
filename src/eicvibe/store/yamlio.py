@@ -8,6 +8,8 @@ per line, which keeps diffs of edited files small.
 
 import csv
 import io
+import os
+import shutil
 from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
@@ -51,6 +53,36 @@ class FileError(ValueError):
         self.path = Path(path)
 
 
+def written_beside(path: Path, content: bytes) -> Path:
+    """``content`` in a new file beside ``path``, on the disk and with ``path``'s permissions, ready to
+    be renamed onto it."""
+    new = path.with_name(f".{path.name}.{os.getpid()}.part")
+    try:
+        with new.open("wb") as out:
+            out.write(content)
+            out.flush()
+            os.fsync(out.fileno())
+        if path.exists():
+            shutil.copymode(path, new)
+    except BaseException:
+        new.unlink(missing_ok=True)
+        raise
+    return new
+
+
+def write_file(path: Path, text: str) -> Path:
+    """Write a file whole: whoever reads it, or a write that fails, finds the old one or the new one,
+    never a part."""
+    target = Path(path).resolve()  # through a link, to the file it is
+    target.parent.mkdir(parents=True, exist_ok=True)
+    new = written_beside(target, text.encode("utf-8"))
+    try:
+        os.replace(new, target)
+    finally:
+        new.unlink(missing_ok=True)
+    return path
+
+
 def read_yaml(path: Path) -> Any:
     try:
         with path.open(encoding="utf-8") as stream:
@@ -67,11 +99,9 @@ def write_yaml(path: Path, data: Any, header: str | None = None) -> Path:
         if not isinstance(data, CommentedMap):
             data = CommentedMap(data)
         data.yaml_set_start_comment(header)
-    path.parent.mkdir(parents=True, exist_ok=True)
     buffer = io.StringIO()
     _yaml().dump(data, buffer)
-    path.write_text(buffer.getvalue(), encoding="utf-8")
-    return path
+    return write_file(path, buffer.getvalue())
 
 
 def flow(value: Any) -> Any:
@@ -133,12 +163,10 @@ def read_table(path: Path) -> tuple[list[str], list[tuple[float, ...]]]:
 def write_table(
     path: Path, header: list[str], rows: Iterable[Iterable[float]], note: str | None = None
 ) -> Path:
-    path.parent.mkdir(parents=True, exist_ok=True)
     buffer = io.StringIO()
     if note:
         buffer.writelines(f"# {line}\n" for line in note.splitlines())
     writer = csv.writer(buffer, lineterminator="\n")
     writer.writerow(header)
     writer.writerows([repr(float(v)) for v in row] for row in rows)
-    path.write_text(buffer.getvalue(), encoding="utf-8")
-    return path
+    return write_file(path, buffer.getvalue())

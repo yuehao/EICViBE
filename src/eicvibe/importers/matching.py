@@ -15,13 +15,18 @@ with the periodic optics of the ring its route enters next, where it lands (all 
 named). Beta inside a stretch with ``limit`` stays below the limit's factor times its design peak
 along its route (or its floor). Where a stretch's target leaves out the dispersion, what is left of it
 is reported: the dispersion and its slope against the ring's, and their invariant H.
+
+A step may first change the lattice (``elements``: a change the steps before it did not see, such as a
+drift lengthened); its stretches may then have to end with the optics they had before the change
+(``unchanged``), so that what the steps before matched beyond them stays as it was. The changes stay:
+the match's lattice is the one its values are for.
 """
 
 import fnmatch
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from eicvibe.domain.lattice import BranchKind, ElementKind, Lattice, Route
+from eicvibe.domain.lattice import BranchKind, ElementKind, Lattice, Route, diff
 from eicvibe.engines.match import SAME, At, Matched, Stretch
 from eicvibe.store.recipe import Matching, MatchStep, MatchStretch
 
@@ -36,6 +41,10 @@ class DesignMatch:
     steps: dict[str, Matched]
     left: dict[str, tuple[float, float, float]]
     """By stretch: the dispersion it ends with less the ring's, its slope's (m, rad), and their H (m)."""
+    lattice: Lattice | None = None
+    """The lattice the values are for: the one matched, with the steps' changes (``elements``)."""
+    changed: tuple[str, ...] = ()
+    """The steps whose ``elements`` changed the lattice."""
 
     @property
     def values(self) -> dict[tuple[str, str], float]:
@@ -62,18 +71,26 @@ def match_design(
     from eicvibe.engines.match import match_lines
 
     model, options = find_engine(engine), Options(fidelity=Fidelity(fidelity))
-    whole = machine_optics(model, lattice, options=options)
-    route_cache: dict[str, object] = {}
-    context = _Context(lattice, routes, model, options, whole, route_cache)
+    context = _Context(lattice, routes, model, options, machine_optics(model, lattice, options=options), {})
     steps: dict[str, Matched] = {}
     left: dict[str, tuple[float, float, float]] = {}
     values: dict[tuple[str, str], float] = {}
+    changed: list[str] = []
     for step in matching.steps:
         branches = {s.name: s.branch for s in step.stretches}
-        stretches = [context.stretch(s, matching, branches) for s in step.stretches]
+        kept: dict[str, dict[str, float]] = {}
+        if step.elements:
+            kept = _ends_before(context, step, matching, branches, values)
+            new = _changed(context.lattice, step)
+            if diff(context.lattice, new):
+                changed.append(step.name)
+                whole = machine_optics(model, new, options=options)
+                context = _Context(new, routes, model, options, whole, {})
+        stretches = [context.stretch(s, matching, branches, kept) for s in step.stretches]
+        keep_signs = matching.keep_signs if step.keep_signs is None else step.keep_signs
         found = match_lines(
-            model, lattice, stretches, _vary(lattice, step, stretches), values=values, options=options,
-            keep_signs=matching.keep_signs, beta_limit=step.beta_limit,
+            model, context.lattice, stretches, _vary(context.lattice, step, stretches), values=values,
+            options=options, keep_signs=keep_signs, beta_limit=step.beta_limit,
         )  # fmt: skip
         steps[step.name] = found
         values = {**values, **found.values}
@@ -83,7 +100,36 @@ def match_design(
                 landing = context.landing(spec)
                 after = found.stretches[spec.name].after
                 left[spec.name] = _left(after, landing)
-    return DesignMatch(steps, left)
+    return DesignMatch(steps, left, context.lattice, tuple(changed))
+
+
+def _changed(lattice: Lattice, step: MatchStep) -> Lattice:
+    """``lattice`` with a step's changes to its element definitions."""
+    from eicvibe.domain.lattice import LatticeBuilder
+    from eicvibe.importers.machine import correct
+
+    builder = LatticeBuilder.from_lattice(lattice)
+    correct(builder, lattice, step.elements, f"match: step {step.name}: elements")
+    return builder.build()
+
+
+def _ends_before(
+    context: _Context, step: MatchStep, matching: Matching, branches: Mapping[str, str], values
+) -> dict[str, dict[str, float]]:
+    """The optics where each of a step's stretches with an ``unchanged`` target ends, before the step
+    changes the lattice (with the values of the steps before), as targets: those it names."""
+    from eicvibe.engines.match import match_lines
+
+    if not any(s.target is not None and s.target.unchanged is not None for s in step.stretches):
+        return {}
+    plain = [s.model_copy(update={"target": None, "limit": False}) for s in step.stretches]
+    stretches = [context.stretch(s, matching, branches) for s in plain]
+    found = match_lines(context.model, context.lattice, stretches, [], values=values, options=context.options)
+    return {
+        s.name: {q: getattr(found.stretches[s.name].after, q) for q in s.target.unchanged}
+        for s in step.stretches
+        if s.target is not None and s.target.unchanged is not None
+    }
 
 
 @dataclass
@@ -129,7 +175,13 @@ class _Context:
             end = self.lattice.placement(spec.to, branch=spec.branch).id
         return start, end
 
-    def stretch(self, spec: MatchStretch, matching: Matching, branches: Mapping[str, str]) -> Stretch:
+    def stretch(
+        self,
+        spec: MatchStretch,
+        matching: Matching,
+        branches: Mapping[str, str],
+        kept: Mapping[str, Mapping[str, float]] | None = None,
+    ) -> Stretch:
         from eicvibe.engines.model import entry_orbit, route_start, shifted
 
         start, end = self.ends(spec)
@@ -151,6 +203,13 @@ class _Context:
         targets = None
         if spec.target is not None and spec.target.stretch is not None:
             targets = self.at(spec.target, branches)
+        elif spec.target is not None and spec.target.unchanged is not None:
+            if kept is None or spec.name not in kept:
+                raise ValueError(
+                    f"match: stretch {spec.name}: an `unchanged` target needs its step to change the "
+                    "lattice (`elements`)"
+                )
+            targets = dict(kept[spec.name])
         elif spec.target is not None:
             landing = self.landing(spec)
             targets = {q: getattr(landing, q) for q in spec.target.periodic or PERIODIC}

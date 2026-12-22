@@ -310,13 +310,14 @@ With `momentum` (P0 c in eV, a value per turn; `b` is the first turn's reference
 before each turn where it changes, the bunch is put about the new one (`rereference!`) and every group
 is built anew with it. Magnets' strengths are normalized, so they follow the reference by
 themselves; the RF cavities, whose kick TrackPad normalizes by the energy they are built with, are
-groups of their own, so that they follow it too.
+groups of their own, so that they follow it too. Each keeps its harmonic number: its frequency, which
+its rows give at the reference speed `beta_ref`, follows the revolution's, beta c / L.
 """
 function centroids(lat::Lattice, b::Beam, coords::AbstractMatrix, turns::Integer, cuts::AbstractVector,
                    first::AbstractVector, count::AbstractVector, kinds::AbstractVector, names::AbstractString,
                    columns::AbstractString, base::AbstractMatrix, group::AbstractVector, ramp::AbstractVector,
                    delta::AbstractMatrix, fraction::AbstractMatrix, momentum=nothing;
-                   rad::Integer=0, seed::Integer=0)
+                   rad::Integer=0, seed::Integer=0, beta_ref::Real=0.0)
     r, lost, through, x, y, counts = _setup(lat, coords, turns, cuts, rad)
     place = _places(through, cuts, length(lat.elements))
     index = header(columns)
@@ -352,6 +353,9 @@ function centroids(lat::Lattice, b::Beam, coords::AbstractMatrix, turns::Integer
             part .= view(base, at:at + p - 1, :)
             for c in contributions[g]
                 part .+= fraction[Int(ramp[c]), t] .* view(delta, delta_at[c]:delta_at[c] + p - 1, :)
+            end
+            if momentum !== nothing && beta_ref > 0
+                part[:, index[:freq]] .*= beam.beta / beta_ref  # the harmonic number kept
             end
             for j in 1:p
                 e = element(KINDS[Int(kinds[at + j - 1]) + 1], Symbol(labels[at + j - 1]),

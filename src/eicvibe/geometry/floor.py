@@ -263,9 +263,11 @@ def _shared_faces(lattice: Lattice) -> dict[str, tuple[Matrix, Matrix]]:
 
 
 def _angle_between(a: Matrix, b: Matrix) -> float:
-    relative = _mul(_transpose(a), b)
-    trace = relative[0][0] + relative[1][1] + relative[2][2]
-    return math.acos(max(-1.0, min(1.0, (trace - 1.0) / 2.0)))
+    """The angle of the rotation from ``a`` to ``b``: 2 sin and 2 cos of it from the relative rotation's
+    skew part and trace, so that it is exact near 0 (acos of the trace alone is not below ~1e-8 rad)."""
+    m = _mul(_transpose(a), b)
+    skew = math.hypot(m[2][1] - m[1][2], m[0][2] - m[2][0], m[1][0] - m[0][1])
+    return math.atan2(skew, m[0][0] + m[1][1] + m[2][2] - 1.0)
 
 
 def floor_geometry(lattice: Lattice) -> FloorGeometry:

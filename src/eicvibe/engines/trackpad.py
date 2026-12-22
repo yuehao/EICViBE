@@ -35,7 +35,7 @@ from importlib.util import find_spec
 from pathlib import Path
 from typing import Any
 
-from eicvibe.domain.lattice import ElementKind, Lattice, PlacedElement
+from eicvibe.domain.lattice import ElementKind, Lattice, PlacedElement, rf_voltage
 
 from .adapter import Changes, EngineAdapter, EngineSession
 from .contracts import (
@@ -62,6 +62,7 @@ from .contracts import (
 )
 from .convert import (
     C_LIGHT,
+    at_momentum,
     bend_edges,
     bend_field,
     common_tilt,
@@ -70,6 +71,7 @@ from .convert import (
     integrated,
     patch_frame,
     reference,
+    reference_along,
     rf_frequency,
     rf_phase,
 )
@@ -344,6 +346,15 @@ class TrackPadSession(EngineSession):
         self._beta0 = particle["beta0"]
         self._revolution = self._beta0 * C_LIGHT / self.layout.length if self.layout.length else 0.0
         self._fidelity = options.fidelity
+        self._along = reference_along(NAME, lattice, self.branch)
+        self._accelerates = self._along.accelerates
+        """Whether the line's design reference gains energy (ADR 0023). TrackPad keeps one reference energy
+        along a line: the branch's at its start. Its particles gain the energy instead, the magnets are
+        given the same fields at that reference (their normalized strengths times the momentum there over
+        the start's), each cavity's phase is moved by how much earlier the reference particle reaches it,
+        and coordinates are put about the design reference where they come in and go out."""
+        self._pc0 = particle["pc"]
+        self._delays = self._along.delays() if self._accelerates else ()
         pieces: list[tuple[str, str, dict[str, float]]] = []
         self._first: dict[str, int] = {}
         self._kinds: dict[str, list[str]] = {}
@@ -364,7 +375,35 @@ class TrackPadSession(EngineSession):
         """Seeds of the quantum excitation's random numbers: a new one each call, whose turns count from 1."""
 
     def _pieces(self, placed: PlacedElement) -> list[tuple[str, str, dict[str, float]]]:
-        return _pieces(placed, effective(placed, self.values), self._beta0, self._revolution, self._fidelity)
+        return self._made(placed, self.values)
+
+    def _made(self, placed: PlacedElement, values: Values) -> list[tuple[str, str, dict[str, float]]]:
+        """An occurrence's TrackPad elements with ``values``. In a line that accelerates, a pure quadrupole
+        is integrated in steps rather than in closed form: TrackPad's LBend leaves out the particles' slip
+        against the reference's speed, which particles that gain the energy themselves have."""
+        groups = self._groups(placed, values)
+        closed = not self._accelerates
+        return _pieces(placed, groups, self._beta0, self._revolution, self._fidelity, closed=closed)
+
+    def _groups(self, placed: PlacedElement, values: Values) -> dict[str, Any]:
+        """An occurrence's groups with ``values``, at TrackPad's one reference in a line that accelerates."""
+        groups = effective(placed, values)
+        if not self._accelerates:
+            return groups
+        if placed.kind is ElementKind.RFCAVITY:
+            # The reference particle reaches the kick earlier than TrackPad's: the phase it sees there.
+            k = self._along.index[placed.id]
+            energy = self._along.energies[k]
+            early = (
+                self._delays[k]
+                + 0.5 * placed.length * (1.0 / self._beta0 - 1.0 / self._along.beta(energy)) / C_LIGHT
+            )
+            rf = groups["RFP"]
+            omega = 2 * math.pi * rf_frequency(NAME, placed.name, rf, self._revolution)
+            rf["phase"] = (rf.get("phase") or 0.0) + omega * early
+            return groups
+        ratio = self._along.pc_in(placed.id) / self._pc0
+        return groups if ratio == 1.0 else at_momentum(groups, placed.kind, placed.length, ratio)
 
     # -- settings ----------------------------------------------------------------
 
@@ -382,7 +421,7 @@ class TrackPadSession(EngineSession):
 
     def _rows(self, placed: PlacedElement, values: Values):
         """The kind codes, names and rows of an occurrence's pieces with ``values``."""
-        pieces = _pieces(placed, effective(placed, values), self._beta0, self._revolution, self._fidelity)
+        pieces = self._made(placed, values)
         kinds, names, _, rows = _arrays(pieces)
         return kinds, names.split("\n"), rows
 
@@ -464,6 +503,64 @@ class TrackPadSession(EngineSession):
     def _to_trackpad(self, x, px, y, py, zeta, delta):
         return np.array([x, px, y, py, zeta / self._beta0, float(self.jl.deltae(delta, self.beam))])
 
+    def _entering(self, coordinates: np.ndarray, occurrence: str) -> np.ndarray:
+        """Rows of coordinates about the design reference where ``occurrence`` starts, put about
+        TrackPad's (the branch's start): the same particles, their momenta over its reference momentum and
+        their delay after a particle that kept its speed."""
+        if not self._accelerates:
+            return coordinates
+        k = self._along.index[occurrence]
+        return self._rereferenced(coordinates, k, inward=True)
+
+    def _leaving(self, coordinates: np.ndarray, occurrence: str) -> np.ndarray:
+        """Rows of coordinates about TrackPad's reference where ``occurrence`` ends, put about the design
+        reference there."""
+        if not self._accelerates:
+            return coordinates
+        return self._rereferenced(coordinates, self._along.index[occurrence] + 1, inward=False)
+
+    def _rereferenced(self, coordinates: np.ndarray, k: int, inward: bool) -> np.ndarray:
+        """Rows (x, px, y, py, zeta, delta) at point ``k`` of the branch (0 its start, k + 1 its kth
+        occurrence's exit) between the design reference there and TrackPad's: ``inward`` to TrackPad's."""
+        out = np.array(coordinates, dtype=float, copy=True).reshape(-1, 6)
+        energy = self._along.energies[k]
+        ratio, beta = self._along.pc(energy) / self._pc0, self._along.beta(energy)
+        early = C_LIGHT * self._delays[k]
+        if inward:
+            out[:, 1] *= ratio
+            out[:, 3] *= ratio
+            out[:, 5] = (1.0 + out[:, 5]) * ratio - 1.0
+            out[:, 4] = (out[:, 4] / beta + early) * self._beta0
+        else:
+            out[:, 1] /= ratio
+            out[:, 3] /= ratio
+            out[:, 5] = (1.0 + out[:, 5]) / ratio - 1.0
+            out[:, 4] = (out[:, 4] / self._beta0 - early) * beta
+        return out
+
+    def _needs_rf(self, options: Options, optics: bool = False) -> None:
+        """Refuse what TrackPad cannot do along a line that accelerates (ADR 0023)."""
+        if not self._accelerates:
+            return
+        gained = ", ".join(self.lattice.placement(o).name for o in self._along.gains())
+        if optics:
+            raise UnsupportedRequest(
+                NAME,
+                [
+                    f"{self.layout.branch.name} accelerates (at {gained}): TrackPad keeps one reference "
+                    "energy along a line, and its optics cannot damp with a growing one (Xsuite's can)"
+                ],
+            )
+        if Effect.LONGITUDINAL not in options.effects:
+            raise UnsupportedRequest(
+                NAME,
+                [
+                    f"{self.layout.branch.name} accelerates (at {gained}): TrackPad keeps one reference "
+                    "energy along a line, so its particles gain the energy themselves, which needs the RF "
+                    "(effect longitudinal)"
+                ],
+            )
+
     def _delta(self, energy: float) -> float:
         """delta from TrackPad's dE: (1 + delta)^2 = 1 + 2 dE / beta0 + dE^2."""
         return math.sqrt(1.0 + 2.0 * energy / self._beta0 + energy * energy) - 1.0
@@ -520,6 +617,7 @@ class TrackPadSession(EngineSession):
 
     def _optics(self, request: OpticsRequest, occurrences: list[str], partial: bool) -> OpticsResult:
         options = request.options
+        self._needs_rf(options, optics=True)
         model, occurrences, orbit_exits, owners, partial = self._part(options, occurrences, partial)
         periodic = self.layout.periodic and not partial
         if periodic:
@@ -624,6 +722,7 @@ class TrackPadSession(EngineSession):
 
     def _orbit(self, request: OrbitRequest, occurrences: list[str], partial: bool) -> OrbitResult:
         options = request.options
+        self._needs_rf(options)
         model, occurrences, exits, _, partial = self._part(options, occurrences, partial)
         radiating = self._radiation(options) > 0  # damping: an orbit has no quantum excitation
         if radiating:
@@ -635,10 +734,23 @@ class TrackPadSession(EngineSession):
             else:
                 start = self.jl.closed_orbit(model, self.beam, request.delta, six)
         else:
-            x, px, y, py, zeta, delta = request.initial or (0.0, 0.0, 0.0, 0.0, 0.0, request.delta)
-            start = self._to_trackpad(x, px, y, py, zeta, delta)
+            initial = request.initial or (0.0, 0.0, 0.0, 0.0, 0.0, request.delta)
+            row = np.array(initial, dtype=float).reshape(1, 6)
+            start = self._to_trackpad(*self._entering(row, occurrences[0])[0])
         orbit = np.asarray(self.jl.along(model, self.beam, start, radiating=radiating))
         self._check(orbit, occurrences, exits)
+        rows = np.array(
+            [
+                [
+                    *(float(orbit[c][i]) for c in range(4)),
+                    float(orbit[4][i]) * self._beta0,
+                    self._delta(float(orbit[5][i])),
+                ]
+                for i in exits
+            ]
+        )
+        if self._accelerates:
+            rows = np.vstack([self._leaving(row, o) for row, o in zip(rows, occurrences, strict=True)])
         return OrbitResult(
             engine=NAME,
             fidelity=options.fidelity,
@@ -646,16 +758,15 @@ class TrackPadSession(EngineSession):
             branch=self.branch,
             closed=self.layout.periodic and not partial,
             occurrences=tuple(occurrences),
-            x=tuple(float(orbit[0][i]) for i in exits),
-            px=tuple(float(orbit[1][i]) for i in exits),
-            y=tuple(float(orbit[2][i]) for i in exits),
-            py=tuple(float(orbit[3][i]) for i in exits),
-            zeta=tuple(float(orbit[4][i]) * self._beta0 for i in exits),
-            delta=tuple(self._delta(float(orbit[5][i])) for i in exits),
+            **{
+                k: tuple(float(v) for v in rows[:, c])
+                for c, k in enumerate(("x", "px", "y", "py", "zeta", "delta"))
+            },
         )
 
     def _track(self, request: TrackRequest) -> TrackResult:
         options = request.options
+        self._needs_rf(options)
         index = dict(zip(self._occurrence_ids, self._exits, strict=True))
         cuts = sorted({index[o] for o in request.observe})
         coords = np.array([self._to_trackpad(*p) for p in request.particles], dtype=float)
@@ -673,9 +784,12 @@ class TrackPadSession(EngineSession):
         n = len(request.particles)
 
         def series(k):
+            def scale(o):  # transverse momenta about the design reference there (ADR 0023)
+                return self._pc0 / self._along.pc_out(o) if k in (1, 3) and self._accelerates else 1.0
+
             return tuple(
                 tuple(
-                    tuple(float(record[cuts.index(index[o]), t, p, k]) for p in range(n))
+                    tuple(float(record[cuts.index(index[o]), t, p, k]) * scale(o) for p in range(n))
                     for t in range(request.turns)
                 )
                 for o in request.observe
@@ -708,7 +822,9 @@ class TrackPadSession(EngineSession):
     ) -> BeamTrack:
         """Julia averages the bunch at every observation point, every turn, and with ``ramps`` rebuilds
         the elements whose settings move before each turn they change; with ``momentum`` it puts the
-        bunch about each turn's reference and rebuilds the cavities with it."""
+        bunch about each turn's reference and rebuilds the cavities with it, each at its harmonic number:
+        its frequency follows the revolution's (beta c / L) from the session's beta0."""
+        self._needs_rf(options)
         part = len(occurrences) < len(self._occurrence_ids)
         model, occurrences, exits, _, _ = self._part(options, occurrences, part)
         index = dict(zip(occurrences, exits, strict=True))
@@ -718,6 +834,7 @@ class TrackPadSession(EngineSession):
             particle = reference(NAME, self.lattice, self.branch)
             beam = self.jl.beam(float(momentum[0]), particle["mass"], particle["charge"])
             beta_first, beta_last = (p / math.hypot(p, particle["mass"]) for p in (momentum[0], momentum[-1]))
+        coordinates = self._entering(coordinates, occurrences[0])
         initial = coordinates.copy()
         initial[:, 4] = coordinates[:, 4] / beta_first
         initial[:, 5] = [float(self.jl.deltae(d, beam)) for d in coordinates[:, 5]]
@@ -725,8 +842,9 @@ class TrackPadSession(EngineSession):
         if ramps or momentum is not None:
             groups = self._ramped(ramps, turns, options, cavities=momentum is not None)
             x, y, count, final, lost = self.jl.centroids(
-                model, beam, initial, turns, np.array(cuts, dtype=np.int64), *groups, momentum, **radiation
-            )
+                model, beam, initial, turns, np.array(cuts, dtype=np.int64), *groups, momentum,
+                beta_ref=self._beta0, **radiation,
+            )  # fmt: skip
             if ramps:
                 after: dict[tuple[str, str], float] = {}
                 for ramp in ramps:
@@ -741,6 +859,7 @@ class TrackPadSession(EngineSession):
         energy = final[:, 5]
         final[:, 4] *= beta_last
         final[:, 5] = np.sqrt(1.0 + 2.0 * energy / beta_last + energy * energy) - 1.0
+        final = self._leaving(final, occurrences[-1])
         return BeamTrack(
             observe=tuple(observe),
             turns=turns,
@@ -827,7 +946,13 @@ def _turned(strengths: dict[str, float], roll: float) -> dict[str, float]:
 
 
 def _pieces(
-    placed: PlacedElement, groups: dict[str, Any], beta0: float, revolution: float, fidelity: Fidelity
+    placed: PlacedElement,
+    groups: dict[str, Any],
+    beta0: float,
+    revolution: float,
+    fidelity: Fidelity,
+    *,
+    closed: bool = True,
 ) -> list[tuple[str, str, dict[str, float]]]:
     """The TrackPad elements of one occurrence as (name, kind, parameters); the last is named with its id."""
     oid, kind, length = placed.id, placed.kind, placed.length
@@ -856,7 +981,7 @@ def _pieces(
         strengths["order"] = max(strengths["order"], order)
         name = {1: "quadrupole", 2: "sextupole", 3: "octupole"}[order]
         values = {"L": length, "steps": steps} | strengths | roll
-        if auto and order == 1 and _only(strengths, "b1"):
+        if closed and auto and order == 1 and _only(strengths, "b1"):
             values["closed"] = 1.0  # integrated in `steps` where TrackPad's LBend cannot radiate
         elif auto and order > 1:
             values["steps"] = 1
@@ -878,7 +1003,7 @@ def _pieces(
         rf = groups.get("RFP", {})
         cavity = {
             "L": length,
-            "volt": rf.get("voltage", 0.0),
+            "volt": rf_voltage(rf, length),
             "freq": rf_frequency(NAME, placed.name, rf, revolution),
             "harmon": rf.get("harmon") or 1.0,
             # TrackPad's energy gain is sin(philag + 2 pi f z / c), MAD-X's sin(phase - 2 pi f z / c).

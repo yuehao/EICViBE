@@ -25,6 +25,9 @@ Conventions, beyond those of :mod:`eicvibe.domain.lattice.conventions`:
 - RF: ``phase = 2 pi LAG`` with ``zero_phase`` BELOW_TRANSITION, because
   LAG = 0 is the zero crossing that is stable below transition and LAG = 0.5
   the one stable above it; VOLT in MV and FREQ in MHz become V and Hz;
+  in a line ``dE_ref`` is 0, since MAD-X keeps the BEAM's reference energy
+  along a sequence and normalizes the strengths after a cavity to it
+  (ADR 0023);
 - XROTATION, YROTATION and SROTATION are right-handed, like PALS ``x_rot``,
   ``y_rot`` and ``z_rot`` (checked against MAD-X SURVEY);
 - RBEND: with ``option, rbarc`` (the default) L is the chord, so the length
@@ -214,7 +217,8 @@ class _Spec:
 #: Conventions noted once per import rather than once per element.
 _CONVENTIONS = {
     "kick-sign": "kicks became Kn0L = -HKICK and Ks0L = VKICK",
-    "rf-phase": "RF phase became 2 pi LAG mod 2 pi, zero_phase BELOW_TRANSITION; VOLT, FREQ became V, Hz",
+    "rf-phase": "RF phase became 2 pi LAG mod 2 pi, zero_phase BELOW_TRANSITION; VOLT, FREQ became V, Hz; "
+    "in a line dE_ref 0: MAD-X keeps the BEAM's reference energy along a sequence, normalizing to it",
     "rbend": "RBEND became a Bend with the arc length, and E1, E2 measured from the sector faces",
     "spread": "KNL/KSL of an order that also has a per-length strength was spread over the length",
     "drift-like": "imported as a Drift (a Marker if zero length); PALS has no counterpart",
@@ -234,6 +238,7 @@ class _Converter:
         self.branch_labels: set[str] = set()
         self.positions: dict[str, list[float]] = {}  # branch -> MAD-X s of each occurrence, in order
         self.lengths: dict[str, float] = {}
+        self.kind = BranchKind.PERIODIC  # of the sequence being converted
 
     # -- notes ---------------------------------------------------------------
 
@@ -268,6 +273,7 @@ class _Converter:
         self.ids.key = f"branch/{name}"
         self.builder.add_branch(branch, kind)
         self.lengths[branch] = sequence.length
+        self.kind = kind
 
         start = elements[0].name if elements and elements[0].name.endswith("$start") else f"{name}$start"
         groups: dict[str, dict[str, Any]] = {}
@@ -523,6 +529,10 @@ class _Converter:
             voltage, phase = -voltage, phase + math.pi
         phase %= 2 * math.pi  # LAG is periodic, and a LAG above 1 would look like degrees
         rf: dict[str, Any] = {"voltage": voltage, "phase": phase, "zero_phase": "BELOW_TRANSITION"}
+        if self.kind is BranchKind.LINAC:
+            # MAD-X keeps one reference energy along a sequence and normalizes its strengths to it: a line's
+            # cavity accelerates the beam, never the reference (ADR 0023). A ring's keeps it anyway.
+            rf["dE_ref"] = 0.0
         if e.harmon:
             rf["harmon"] = e.harmon
         elif e.freq > 0:

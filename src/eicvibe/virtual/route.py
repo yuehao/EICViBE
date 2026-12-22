@@ -17,7 +17,7 @@ import json
 import queue
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -25,17 +25,24 @@ from typing import Any
 import numpy as np
 
 from eicvibe.diagnostics.bpm import NO_BEAM
-from eicvibe.domain.lattice import ElementKind, Lattice, Route, route_placements, route_problems
+from eicvibe.domain.lattice import (
+    ElementKind,
+    Lattice,
+    Route,
+    branch_reference,
+    route_placements,
+    route_problems,
+)
 from eicvibe.domain.machine import MachineRegistry
 from eicvibe.domain.machine.power import design_value
-from eicvibe.engines.contracts import Fidelity, Options
+from eicvibe.engines.contracts import Effect, Fidelity, Options
 from eicvibe.engines.convert import reference
 from eicvibe.engines.remote import EngineHost
 from eicvibe.engines.worker import EngineWorker, RemoteSession
 from eicvibe.store.beams import DeliveredBeam
 
 from .errors import BpmModel, MachineErrors, VirtualBpms
-from .history import BpmHistory, RunInfo
+from .history import Averaging, BpmHistory, RunInfo
 from .ring import Beam, default_engine
 from .transfer import Injector, Jitter
 
@@ -81,6 +88,9 @@ class RouteRun:
         errors: MachineErrors | None = None,
         delivered: DeliveredBeam | None = None,
         host: EngineHost | None = None,
+        bpms: Sequence[str] | None = None,
+        bpm_resolution: Mapping[str, float] | None = None,
+        averages: Sequence[Averaging] = (),
     ) -> None:
         if problems := route_problems(lattice, route):
             raise ValueError(f"route {route.name} is not one pass: {'; '.join(problems)}")
@@ -90,7 +100,10 @@ class RouteRun:
         self.engine = engine or default_engine()
         self.host = host
         """Where the engine runs (ADR 0015): None here, in a process of its own."""
-        self.options = Options(fidelity=fidelity)
+        self.options = Options(fidelity=fidelity, effects=frozenset({Effect.LONGITUDINAL}))
+        """The shots' tracking: the RF acts, so a line's cavities give the beam its energy (ADR 0023)."""
+        self._optics_options = Options(fidelity=fidelity)
+        """The optics where the route starts: transverse, with the line's design acceleration."""
         self.beam = beam or Beam()
         self.jitter = jitter or Jitter()
         self.bpm = bpm or BpmModel()
@@ -124,14 +137,29 @@ class RouteRun:
                     f"route {route.name} does not start where the beam is delivered ({delivered.branch})"
                 )
             self._pool = delivered.about(reference("route", lattice, first.branch)["pc"])
+        chosen = bpms
         bpms = route_bpms(lattice, route, registry)
+        if chosen is not None:  # those asked for (a commissioning task's)
+            bpms = [b for b in bpms if b[1] in set(chosen)]
         if not bpms:
             raise ValueError(f"route {route.name} has no BPMs to record")
         self._observe = [[b[1] for b in bpms if b[0] == k] for k in range(len(route.segments))]
         self.bpm_names = [b[2] for b in bpms]
         self.bpm_s = [b[3] for b in bpms]
         charge = delivered.charge if delivered is not None else self.beam.charge
-        self._bpms = VirtualBpms(self.bpm, len(bpms), self.beam.particles, charge, self.bpm_names)
+        # A shot of a delivered beam is a sample of it: all of it where it has fewer particles.
+        sent = (
+            min(self.beam.particles, len(delivered.particles))
+            if delivered is not None
+            else self.beam.particles
+        )
+        self._bpms = VirtualBpms(self.bpm, len(bpms), sent, charge, self.bpm_names)
+        if bpm_resolution:  # each BPM's electronics' own (ADR 0022)
+            self._bpms.resolution = np.array([bpm_resolution.get(b[1], self.bpm.resolution) for b in bpms])
+        self.averages = [
+            a if a.resolution is not None else a.model_copy(update={"resolution": self.bpm.orbit_resolution})
+            for a in averages
+        ]
         self._accelerate = _accelerations(lattice, route)
         self._injector: Injector | None = None
         self._commands: queue.Queue[Callable[[], None]] = queue.Queue()
@@ -174,13 +202,14 @@ class RouteRun:
             engine=self.engine,
             host=self.host.name if self.host else None,
             fidelity=self.options.fidelity.value,
-            effects=[],
+            effects=sorted(e.value for e in self.options.effects),
             start=datetime.now(UTC),
             revolution_period=1.0 / self.rate,
             chunk=self.chunk,
             bpms=self.bpm_names,
             occurrences=[o for observe in self._observe for o in observe],
             s=self.bpm_s,
+            averages=self.averages,
             beam=self.beam.model_dump()
             | {
                 "jitter": self.jitter.model_dump(),
@@ -321,7 +350,7 @@ class RouteRun:
 
     def _start_optics(self):
         """The optics and orbit where the route starts, and their origin: where its optics start."""
-        return self._worker.route_start(self.lattice, self.route, self.options, self.values)
+        return self._worker.route_start(self.lattice, self.route, self._optics_options, self.values)
 
     def _shoot(self) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         """One shot along the route: the centroid at every BPM, and how many particles reached it."""
@@ -386,16 +415,18 @@ class RouteRun:
 
 
 def _accelerations(lattice: Lattice, route: Route) -> dict[int, float]:
-    """Where a route leaves a ring the beam is accelerated in: segment index -> p before / p after."""
+    """Where a route leaves a ring the beam is accelerated in: segment index -> p before / p after, the
+    next branch's design reference where the route enters it (ADR 0023)."""
     out = {}
     for k, (before, after) in enumerate(zip(route.segments, route.segments[1:], strict=False)):
         if before.branch == after.branch or before.branch not in route.accelerated:
             continue
-        a, b = (lattice.initial_conditions(s.branch) for s in (before, after))
-        pa = a.reference.pc_ref if a and a.reference else None
-        pb = b.reference.pc_ref if b and b.reference else None
-        if pa and pb:
-            out[k] = pa / pb
+        try:
+            pa = branch_reference(lattice, before.branch).pc_out(before.end)
+            pb = branch_reference(lattice, after.branch).pc_in(after.start)
+        except ValueError:
+            continue
+        out[k] = pa / pb
     return out
 
 

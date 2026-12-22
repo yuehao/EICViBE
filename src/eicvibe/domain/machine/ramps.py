@@ -14,10 +14,14 @@ designers decided:
   linearly and held at its ends;
 - the injection porch and the flattop.
 
-Energies are total energies (eV). A turn is the revolution period at the speed of light, as in the
-designers' sheet (electrons: within 2e-7 at 750 MeV). Magnets keep their normalized strengths
-through the ramp (perfect tracking), so their fields, and their supplies' currents, follow the
-energy.
+Energies are total energies (eV). The designers' waveform is in time: their sheet counts it in turns
+at the speed of light, the ring's length over c, which here is only its unit of time. A beam turns at
+its own speed, so :func:`ramp_timing` counts the ramp's turns by adding up their periods, each the
+revolution period at the energy the turn starts with, L / (beta c): a proton or ion ramp has fewer,
+longer turns early on than its electron twin, and its RF frequency follows (the engines keep each
+cavity's harmonic number as the reference moves). For electrons the two clocks differ by 2e-7 at
+750 MeV. Magnets keep their normalized strengths through the ramp (perfect tracking), so their fields,
+and their supplies' currents, follow the energy.
 """
 
 import bisect
@@ -93,8 +97,10 @@ class EnergyRamp(DomainModel):
         return self.shape(period).turns
 
     def energy(self, turn: float, period: float) -> float:
-        """Total energy (eV) at ``turn`` (turns from the ramp's start), held outside the ramp."""
-        s = self.shape(period)
+        """Total energy (eV) at ``turn`` (``period`` s each from the ramp's start), held outside the ramp."""
+        return self._energy(self.shape(period), turn)
+
+    def _energy(self, s: _Shape, turn: float) -> float:
         n = float(turn)
         m = n - s.start - s.linear  # into the smooth end
         if n < 0.0:
@@ -170,25 +176,98 @@ class RampProfile(DomainModel):
         default_factory=dict, description="Where it came from: the file, its SHA-256, the sheets"
     )
 
-    def ramp_turns(self, period: float) -> int:
-        """Turns from the ramp's start to the flattop (the first at the extraction energy)."""
-        return math.ceil(self.energy.turns(period))
 
-    def extraction_turn(self, period: float) -> int:
-        """Turns from the ramp's start to extraction: the ramp, then the flattop."""
-        return self.ramp_turns(period) + round(self.flattop / period)
+@dataclass(frozen=True)
+class RampTiming:
+    """A ramp on its ring, turn by turn (:func:`ramp_timing`): when each turn starts, and the programs
+    then. Turns are counted from the ramp's start; the flattop is the first turn at the extraction
+    energy, and extraction comes after the flattop's turns."""
 
-    def at(self, turn: float, period: float, mass: float) -> dict[str, float]:
-        """The programs at ``turn`` (turns from the ramp's start): total energy and momentum ``pc``
-        (eV), total RF ``voltage`` (V) and synchronous ``phase`` (rad)."""
-        energy = self.energy.energy(turn, period)
-        voltage, phase = self.rf.at(turn * period)
-        return {"energy": energy, "pc": math.sqrt(energy**2 - mass**2), "voltage": voltage, "phase": phase}
+    profile: RampProfile
+    length: float
+    """m, the ring's."""
+    mass: float
+    """eV, its particles'."""
+    times: tuple[float, ...]
+    """s from the ramp's start at the start of each turn, from 0 to extraction."""
+    flattop_turn: int
+    extraction_turn: int
+
+    @property
+    def unit(self) -> float:
+        """s: the waveform's unit of time, the designers' turn (the ring's length at the speed of light)."""
+        return self.length / C_LIGHT
+
+    @property
+    def flattop_time(self) -> float:
+        return self.times[self.flattop_turn]
+
+    @property
+    def extraction_time(self) -> float:
+        return self.times[self.extraction_turn]
+
+    def period(self, energy: float) -> float:
+        """The revolution period (s) at a total energy (eV)."""
+        return self.length / (C_LIGHT * math.sqrt(1.0 - (self.mass / energy) ** 2))
+
+    def time(self, turn: int) -> float:
+        """s from the ramp's start to the start of ``turn``: before it at injection's period, after
+        extraction at the extraction energy's."""
+        n = int(turn)
+        if n < 0:
+            return n * self.period(self.profile.energy.injection)
+        if n < len(self.times):
+            return self.times[n]
+        return self.times[-1] + (n - len(self.times) + 1) * self.period(self.profile.energy.extraction)
+
+    def at_time(self, time: float) -> dict[str, float]:
+        """The programs at ``time`` (s from the ramp's start): total ``energy`` and momentum ``pc`` (eV),
+        total RF ``voltage`` (V), synchronous ``phase`` (rad), and the revolution ``period`` then (s)."""
+        energy = self.profile.energy.energy(time / self.unit, self.unit)
+        voltage, phase = self.profile.rf.at(time)
+        return {
+            "time": time,
+            "energy": energy,
+            "pc": math.sqrt(energy**2 - self.mass**2),
+            "voltage": voltage,
+            "phase": phase,
+            "period": self.period(energy),
+        }
+
+    def at(self, turn: int) -> dict[str, float]:
+        """The programs on ``turn`` (turns from the ramp's start), at the time it starts."""
+        return self.at_time(self.time(turn))
 
 
-def ramp_period(profile: RampProfile, lattice: Lattice) -> float:
-    """The ring's revolution period at the speed of light (s): the ramp's turn."""
-    return lattice.layout(profile.branch).length / C_LIGHT
+def ramp_timing(profile: RampProfile, lattice: Lattice) -> RampTiming:
+    """When each turn of a ramp starts on its ring: each lasts the revolution period at the energy it
+    starts with, L / (beta c), the energy the designers' waveform gives at that time. The flattop is
+    the first turn starting at or after the waveform's end; its turns, the flattop's time at the
+    extraction energy's period."""
+    layout = lattice.layout(profile.branch)
+    conditions = lattice.initial_conditions(layout.id)
+    reference = conditions.reference if conditions is not None else None
+    if reference is None or reference.species_ref not in SPECIES:
+        raise ValueError(f"ramp {profile.name}: {profile.branch} has no reference particle to time it by")
+    mass, length = SPECIES[reference.species_ref].mass, layout.length
+    unit = length / C_LIGHT
+    shape = profile.energy.shape(unit)
+    end = shape.turns * unit  # s: the waveform reaches the extraction energy
+
+    def period(energy: float) -> float:
+        return length / (C_LIGHT * math.sqrt(1.0 - (mass / energy) ** 2))
+
+    times, t = [0.0], 0.0
+    while t < end:
+        t += period(profile.energy._energy(shape, t / unit))
+        times.append(t)
+    flattop = len(times) - 1
+    top = period(profile.energy.extraction)
+    extraction = flattop + round(profile.flattop / top)
+    for _ in range(extraction - flattop):
+        t += top
+        times.append(t)
+    return RampTiming(profile, length, mass, tuple(times), flattop, extraction)
 
 
 def ramp_cavities(profile: RampProfile, lattice: Lattice) -> list[PlacedElement]:
@@ -223,7 +302,7 @@ def ramp_problems(profile: RampProfile, lattice: Lattice) -> list[str]:
                 f"{where}: {profile.branch}'s reference ({energy / 1e9:.6g} GeV) is not the injection "
                 f"energy ({profile.energy.injection / 1e9:.6g} GeV)"
             )
-    period = ramp_period(profile, lattice)
+    period = layout.length / C_LIGHT  # the waveform's unit of time
     try:
         turns = profile.energy.turns(period)
     except ValueError as error:

@@ -8,9 +8,17 @@ harmonic. Each helper refuses what it cannot represent with
 """
 
 import math
+import re
 from typing import Any, NamedTuple
 
-from eicvibe.domain.lattice import SPECIES, Lattice
+from eicvibe.domain.lattice import (
+    SPECIES,
+    ZERO_PHASE,
+    BranchReference,
+    ElementKind,
+    Lattice,
+    branch_reference,
+)
 
 from .contracts import UnsupportedRequest
 
@@ -91,11 +99,17 @@ def bend_edges(engine: str, bend: dict[str, Any]) -> tuple[float, float]:
     return edges[0], edges[1]
 
 
-def bend_field(bend: dict[str, Any], multipoles: dict[str, Any], length: float) -> float:
-    """A bend's dipole field as ``Kn0`` (1/m): given, or the reference curvature if ``Kn0_from_g_ref``."""
+def bend_kick(bend: dict[str, Any], multipoles: dict[str, Any], length: float) -> float:
+    """A bend's integrated dipole field as ``Kn0L`` (rad): given, or its reference angle if
+    ``Kn0_from_g_ref`` (which :func:`~.model.effective` clears where a setting gives the field)."""
     if multipoles.get("Kn0") or multipoles.get("Kn0L"):
-        return per_length(multipoles, "Kn", 0, length)
-    return bend.get("angle_ref", 0.0) / length if bend.get("Kn0_from_g_ref", True) else 0.0
+        return integrated(multipoles, "Kn", 0, length)
+    return bend.get("angle_ref", 0.0) if bend.get("Kn0_from_g_ref", True) else 0.0
+
+
+def bend_field(bend: dict[str, Any], multipoles: dict[str, Any], length: float) -> float:
+    """A bend's dipole field as ``Kn0`` (1/m): :func:`bend_kick` over its length."""
+    return bend_kick(bend, multipoles, length) / length
 
 
 def reference(engine: str, lattice: Lattice, branch: str) -> dict[str, float]:
@@ -113,8 +127,36 @@ def reference(engine: str, lattice: Lattice, branch: str) -> dict[str, float]:
     }
 
 
-#: phi0 of each ``RFP.zero_phase``: the energy gain goes as sin(phase + phi0) (MAD-X's 2 pi LAG is phi0 = 0).
-ZERO_PHASE = {"BELOW_TRANSITION": 0.0, "ACCELERATING": math.pi / 2, "ABOVE_TRANSITION": math.pi}
+# ZERO_PHASE, the domain's: phi0 of each ``RFP.zero_phase``, the energy gain going as sin(phase + phi0)
+# (MAD-X's 2 pi LAG is phi0 = 0). Kept importable from here.
+
+
+_NORMALIZED = re.compile(r"K[ns]\d+L?")
+
+
+def at_momentum(groups: dict[str, Any], kind: ElementKind, length: float, ratio: float) -> dict[str, Any]:
+    """An occurrence's groups with its normalized magnetic strengths (``KnN``, ``KsN``, their integrals,
+    ``Ksol``, a bend's implied reference field) for a reference of ``1 / ratio`` times the momentum they
+    are normalized to: the same fields, for an engine that keeps another reference (ADR 0023)."""
+    out = {name: dict(group) for name, group in groups.items()}
+    multipoles = out.setdefault("MagneticMultipoleP", {})
+    if kind is ElementKind.BEND and length:
+        multipoles["Kn0"] = bend_field(out.get("BendP", {}), multipoles, length)
+        multipoles.pop("Kn0L", None)
+    for key, value in list(multipoles.items()):
+        if _NORMALIZED.fullmatch(key) and value:
+            multipoles[key] = value * ratio
+    if out.get("SolenoidP", {}).get("Ksol"):
+        out["SolenoidP"]["Ksol"] *= ratio
+    return out
+
+
+def reference_along(engine: str, lattice: Lattice, branch: str) -> BranchReference:
+    """The branch's design reference along it (ADR 0023); what keeps it from having one, refused."""
+    try:
+        return branch_reference(lattice, branch)
+    except ValueError as error:
+        raise UnsupportedRequest(engine, [str(error)]) from None
 
 
 def rf_phase(engine: str, name: str, rf: dict[str, Any]) -> float:

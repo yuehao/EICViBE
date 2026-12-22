@@ -38,7 +38,20 @@ import h5py
 import numpy as np
 from pydantic import BaseModel, Field
 
-from eicvibe.diagnostics.bpm import OrbitSeries, PlaneData, TurnByTurn
+from eicvibe.diagnostics.bpm import NO_BEAM, VALID, OrbitSeries, PlaneData, TurnByTurn
+
+
+class Averaging(BaseModel):
+    """An averaged acquisition a run records (ADR 0022): each reading the mean of ``turns`` turns (or
+    shots) of its BPMs, from turn 0 on, with ``resolution`` noise (mm rms), the latest ``buffer`` kept."""
+
+    name: str
+    turns: int = Field(ge=1)
+    buffer: int = Field(ge=1)
+    bpms: list[str] = Field(description="Its BPMs: names in the run's BPMs")
+    resolution: float | None = Field(
+        None, ge=0, description="mm rms a reading; None: the run's orbit resolution"
+    )
 
 
 class RunInfo(BaseModel):
@@ -96,6 +109,9 @@ class RunInfo(BaseModel):
         description="A ring's pulsed kickers (ADR 0019): the pulses' shape, width (s) and jitter, the route, "
         "and each program's kicks; the 'inject' and 'extract' events give the peaks each firing had",
     )
+    averages: list[Averaging] = Field(
+        default_factory=list, description="The averaged acquisitions it records (ADR 0022), each in averages/"
+    )
 
 
 @dataclass
@@ -151,24 +167,29 @@ class BpmHistory:
         status: np.ndarray,
         wall: float | tuple[float, float],
         slow: tuple[np.ndarray, np.ndarray] | None = None,
+        times: np.ndarray | None = None,
     ) -> None:
         """A chunk of readings ``[bpm, turn]`` from turn ``first``, tracked in the wall-clock interval
         ``wall`` (or by the time ``wall``), and its share of the slow orbit: of ``slow`` (the readings
-        without their turn-by-turn noise, x and y) where given, with :attr:`slow_noise` on each sample."""
+        without their turn-by-turn noise, x and y) where given, with :attr:`slow_noise` on each sample.
+        ``times``: the beam time at the start of each of its turns (s from the run's start), where the
+        turns are not all :attr:`RunInfo.revolution_period` long (a ramp's)."""
         if not self.writable:
             raise PermissionError("this history is open for reading")
         count = x.shape[1]
         path = self.directory / "tbt" / f"{first:012d}-{count}.h5"
         _save(path, x, y, intensity, status)
         sx, sy = slow if slow is not None else (x, y)
+        for averaging in self.info.averages:
+            self._average(averaging, first, sx, sy, intensity, times)
         if self.info.slow_period > 0 and isinstance(wall, tuple):
-            self._slow_orbit(first, sx, sy, intensity, wall)
+            self._slow_orbit(first, sx, sy, intensity, wall, times)
         else:
             with warnings.catch_warnings():  # a BPM with no reading in a whole chunk averages to NaN
                 warnings.simplefilter("ignore", RuntimeWarning)
                 means = [np.nanmean(a, axis=1) for a in (sx, sy, intensity)]
             moment = wall[1] if isinstance(wall, tuple) else wall
-            self._orbit_record(first, count, moment, means)
+            self._orbit_record(first, count, moment, means, None if times is None else float(times[0]))
         if self.info.buffer_turns:
             self._keep_buffer(first + count)
         else:
@@ -181,7 +202,7 @@ class BpmHistory:
             self._write_slow()
         self._slow = None
 
-    def _slow_orbit(self, first: int, x, y, intensity, wall: tuple[float, float]) -> None:
+    def _slow_orbit(self, first: int, x, y, intensity, wall: tuple[float, float], times=None) -> None:
         """Average the chunk's turns into samples of ``slow_period`` seconds of wall clock.
 
         The turns of a chunk are spread evenly over the interval it took, so each sample averages
@@ -201,6 +222,7 @@ class BpmHistory:
                 self._slow = {
                     "bin": int(sample),
                     "first": first + int(turns[0]),
+                    "time": None if times is None else float(times[int(turns[0])]),
                     "turns": 0,
                     "sums": np.zeros((3, n)),
                     "counts": np.zeros((3, n)),
@@ -217,14 +239,98 @@ class BpmHistory:
         acc = self._slow
         with np.errstate(invalid="ignore", divide="ignore"):
             means = [acc["sums"][k] / acc["counts"][k] for k in range(3)]
-        self._orbit_record(acc["first"], acc["turns"], acc["bin"] * self.info.slow_period, means)
+        self._orbit_record(acc["first"], acc["turns"], acc["bin"] * self.info.slow_period, means, acc["time"])
         self._slow = None
 
-    def _orbit_record(self, first: int, turns: int, wall: float, means: list[np.ndarray]) -> None:
+    def _average(self, spec: Averaging, first: int, x, y, intensity, times) -> None:
+        """Add a chunk's turns to an averaged acquisition: a reading per ``spec.turns`` turns from turn 0,
+        the mean of its BPMs' readings without their turn-by-turn noise, with its own noise."""
+        if not hasattr(self, "_averaging"):
+            self._averaging: dict[str, dict[str, Any]] = {}
+            self._average_noise = np.random.default_rng(97)
+        rows = [self.info.bpms.index(b) for b in spec.bpms]
+        state = self._averaging.setdefault(spec.name, {"bin": None})
+        count = x.shape[1]
+        bins = (first + np.arange(count)) // spec.turns
+        for b in np.unique(bins):
+            cut = bins == b
+            k = int(np.flatnonzero(cut)[0])
+            if state["bin"] is not None and state["bin"] != b:
+                self._emit(spec, state)
+            if state["bin"] != b:
+                n = len(rows)
+                start = float(times[k]) if times is not None else (first + k) * self.info.revolution_period
+                state.update(bin=int(b), time=start, sums=np.zeros((3, n)), counts=np.zeros((3, n)), turns=0)
+            for i, matrix in enumerate((x, y, intensity)):
+                part = matrix[rows][:, cut]
+                finite = np.isfinite(part)
+                state["sums"][i] += np.where(finite, part, 0.0).sum(axis=1)
+                state["counts"][i] += finite.sum(axis=1)
+            state["turns"] += int(cut.sum())
+            if state["turns"] == spec.turns:  # whole: read
+                self._emit(spec, state)
+
+    def _emit(self, spec: Averaging, state: dict[str, Any]) -> None:
+        with np.errstate(invalid="ignore", divide="ignore"):
+            means = state["sums"] / state["counts"]
+        noise = spec.resolution * self._average_noise.standard_normal((2, means.shape[1]))
+        means[:2] += noise
+        record = np.concatenate([[state["bin"] * spec.turns, state["turns"], state["time"]], means.ravel()])
+        path = self.directory / "averages" / f"{spec.name}.bin"
+        path.parent.mkdir(exist_ok=True)
+        with open(path, "ab") as out:
+            out.write(record.astype(np.float64).tobytes())
+        width = 3 + 3 * len(spec.bpms)
+        if path.stat().st_size // (8 * width) > 2 * spec.buffer:  # the buffer keeps the latest
+            kept = np.fromfile(path, dtype=np.float64).reshape(-1, width)[-spec.buffer :]
+            path.write_bytes(kept.astype(np.float64).tobytes())
+        state["bin"] = None
+
+    def averaged(self, name: str) -> TurnByTurn:
+        """An averaged acquisition's readings its buffer keeps (ADR 0022), as an acquisition whose turns
+        are its readings: ``revolution_period`` its readings' period at the run's revolution, its
+        ``metadata`` the turns each starts at and the beam time then."""
+        [spec] = [a for a in self.info.averages if a.name == name] or [None]
+        if spec is None:
+            raise KeyError(f"this run records no averaged acquisition {name!r}")
+        width = 3 + 3 * len(spec.bpms)
+        path = self.directory / "averages" / f"{name}.bin"
+        raw = np.fromfile(path, dtype=np.float64) if path.exists() else np.zeros(0)
+        records = raw[: len(raw) // width * width].reshape(-1, width)[-spec.buffer :]
+        n = len(spec.bpms)
+        x, y, intensity = (records[:, 3 + k * n : 3 + (k + 1) * n].T for k in range(3))
+        status = np.where(np.isfinite(x), VALID, NO_BEAM)
+        s = np.asarray(self.info.s)[[self.info.bpms.index(b) for b in spec.bpms]]
+        first = int(records[0, 0]) // spec.turns if len(records) else 0
+        return TurnByTurn(
+            ring=self.info.branch,
+            x=PlaneData(tuple(spec.bpms), s, x, intensity, status),
+            y=PlaneData(tuple(spec.bpms), s, y, intensity, status),
+            first_turn=first,
+            time=self.info.start + timedelta(seconds=float(records[0, 2]))
+            if len(records)
+            else self.info.start,
+            revolution_period=spec.turns * self.info.revolution_period,
+            source=f"virtual {self.info.branch} run {self.info.id}, {name}: the mean of {spec.turns} "
+            f"{self.info.unit}s a reading",
+            metadata={
+                "run": self.info.id,
+                "acquisition": name,
+                "turns": spec.turns,
+                "first_turns": records[:, 0].astype(int).tolist(),
+                "beam_time": records[:, 2].tolist(),
+            },
+        )
+
+    def _orbit_record(
+        self, first: int, turns: int, wall: float, means: list[np.ndarray], beam_time: float | None = None
+    ) -> None:
         if self.slow_noise is not None:
             noise = self.slow_noise(len(means[0]))
             means = [means[0] + noise[0], means[1] + noise[1], *means[2:]]
-        record = np.concatenate([[first, turns, first * self.info.revolution_period, wall], *means])
+        if beam_time is None:
+            beam_time = first * self.info.revolution_period
+        record = np.concatenate([[first, turns, beam_time, wall], *means])
         with open(self.directory / "orbit.bin", "ab") as out:
             out.write(record.astype(np.float64).tobytes())
 

@@ -15,6 +15,8 @@
     beams/<branch>.yaml, .csv the beam delivered at a branch's start (ADR 0012)
     ramps/<name>.yaml, .csv   a ring's ramp: its energy and RF programs (ADR 0013)
     pulses/<name>.yaml        a ring's pulsed kickers: its injection and extraction (ADR 0019)
+    import.yaml               how the lattice files are made from the design files (ADR 0020)
+    tasks/<name>.yaml         commissioning tasks: one simulation each, as a script runs it (ADR 0021)
     measurements/             reserved: the magnetic measurement database
     build/                    written by ``eicvibe build``; never edited
 
@@ -37,6 +39,7 @@ from eicvibe.domain.machine.ramps import RampProfile, ramp_problems
 
 from .beams import BEAMS_DIR, DeliveredBeam, read_beams
 from .device_files import References, read_devices, write_devices
+from .edits import edited
 from .lattice_files import (
     _BRANCH_HEADER,
     LATTICE_DIR,
@@ -66,6 +69,8 @@ validates them and `eicvibe build` writes build/ (never edit build/).
   settings/*.yaml           operating settings, e.g. a mode's magnet strengths
   beams/, ramps/            beams delivered at branch starts; rings' ramps (energy and RF programs)
   pulses/                   rings' pulsed kickers: their injection and extraction programs
+  import.yaml               how the lattice files are made from the design files (`eicvibe import`)
+  tasks/                    commissioning tasks, one simulation each (`eicvibe-virtual task`)
   measurements/             reserved: magnetic measurements"""
 
 _SETTINGS_HEADER = """{description}
@@ -301,7 +306,7 @@ def set_design(
     lattice = lattice or load_lattice(folder)
     directory = folder / LATTICE_DIR
     files = {branch: read_yaml(directory / f"{branch}.yaml") for branch in read_index(folder)["branches"]}
-    edited: set[str] = set()
+    touched: set[str] = set()
     changes = []
     for definition, groups in design_values(lattice, values).items():
         element = lattice.element(definition)
@@ -323,11 +328,50 @@ def set_design(
                 if old == value:
                     continue
                 entry[group][name] = float(value)
-                edited.add(branch)
+                touched.add(branch)
                 changes.append(f"{where} {group}.{name}: {old} -> {value}")
-    for branch in edited:
-        write_yaml(directory / f"{branch}.yaml", files[branch])
+    _write_branches(folder, {branch: files[branch] for branch in touched})
     return changes
+
+
+def _write_branches(folder: Path, files: Mapping[str, Any]) -> None:
+    """Replace branches' lattice files, all of them or none (:func:`~.edits.edited`)."""
+    if files:
+        with edited(folder) as draft:
+            for branch, data in files.items():
+                write_yaml(draft / LATTICE_DIR / f"{branch}.yaml", data)
+
+
+def set_elements(folder: Path, new: Lattice, old: Lattice | None = None) -> list[str]:
+    """Make the folder's element definitions those of ``new``: its lattice with definitions changed
+    (lengths, groups' fields, such as a match step's changes and the floor they move), edited in place
+    as :func:`set_design` does. Anything else that differs (elements added or removed, occurrences,
+    branches) is refused. Returns what changed: ``<element> <field>: old -> new``."""
+    from eicvibe.domain.lattice import ChangeKind, diff
+
+    folder = Path(folder)
+    old = old or load_lattice(folder)
+    changes = diff(old, new)
+    if other := [c for c in changes if c.entity != "element" or c.kind is not ChangeKind.MODIFIED]:
+        raise ValueError(f"only element definitions change in place, not: {other[0]}")
+    directory = folder / LATTICE_DIR
+    files = {branch: read_yaml(directory / f"{branch}.yaml") for branch in read_index(folder)["branches"]}
+    touched: set[str] = set()
+    out = []
+    for change in changes:
+        name = old.element(change.id).name
+        branch = next((b for b, data in files.items() if name in (data.get("elements") or {})), None)
+        if branch is None:
+            raise ValueError(f"no lattice file defines {name}")
+        entry = files[branch]["elements"][name]
+        group, _, key = change.field.rpartition(".")
+        if group and entry.get(group) is None:
+            entry[group] = flow({})
+        (entry[group] if group else entry)[key] = change.new
+        touched.add(branch)
+        out.append(f"{name} {change.field}: {change.old} -> {change.new}")
+    _write_branches(folder, {branch: files[branch] for branch in touched})
+    return out
 
 
 def read_settings(folder: Path, name: str, lattice: Lattice) -> list[Setting]:
@@ -362,6 +406,7 @@ def check_machine(folder: Path) -> list[str]:
         for p in pulse_problems(pulses, machine.lattice, machine.routes)
     ]
     problems += [f"import: {p}" for p in recipe_problems(folder, machine.lattice)]
+    problems += [f"tasks: {p}" for p in task_problems(folder, machine)]
     stale = [c for c in update_names(folder, machine, write=False) if c.startswith("eic ")]
     if stale:
         problems.append(
@@ -369,6 +414,38 @@ def check_machine(folder: Path) -> list[str]:
             f"(`eicvibe build` updates them), e.g. {stale[0]}"
         )
     return problems
+
+
+def task_problems(folder: Path, machine: Machine) -> list[str]:
+    """What keeps a folder's commissioning tasks (ADR 0021) from running: a file that is not one, or
+    a branch, beam, pulse file or ramp it names that the folder does not have."""
+    from .tasks import read_task, task_bpms, task_names
+
+    problems = []
+    branches = {b.name for b in machine.lattice.branches}
+    for name in task_names(folder):
+        try:
+            task = read_task(Path(folder), name)
+        except FileError as error:
+            problems.append(str(error))
+            continue
+        named = [*(task.path.branches if task.path else ()), *([task.ring] if task.ring else [])]
+        named += list(task.injection.path) if task.injection else []
+        named += [task.extraction.into] if task.extraction else []
+        problems += [f"{name}: no branch {b}" for b in dict.fromkeys(named) if b not in branches]
+        if task.beam.delivered and task.beam.delivered not in machine.beams:
+            problems.append(f"{name}: no beams/{task.beam.delivered}")
+        for which in (task.injection, task.extraction):
+            if which is not None and which.pulses not in machine.pulses:
+                problems.append(f"{name}: no pulses/{which.pulses}.yaml")
+        if task.ramp and task.ramp not in machine.ramps:
+            problems.append(f"{name}: no ramps/{task.ramp}")
+        if task.diagnostics.bpms and not [p for p in problems if p.startswith(f"{name}: no branch")]:
+            try:  # what it asks of its BPMs, against what they offer (ADR 0022)
+                task_bpms(task, machine.lattice, machine.description)
+            except ValueError as error:
+                problems.append(f"{name}: {error}")
+    return list(dict.fromkeys(problems))
 
 
 def recipe_problems(folder: Path, lattice: Lattice) -> list[str]:

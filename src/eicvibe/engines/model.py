@@ -70,6 +70,8 @@ SETTINGS = frozenset(
         "BodyShiftP.y_rot",
     }
 )
+#: A bend's own field, per length or integrated.
+_DIPOLE_FIELDS = frozenset({"MagneticMultipoleP.Kn0", "MagneticMultipoleP.Kn0L"})
 
 
 class Session(Protocol):
@@ -208,7 +210,11 @@ def _beyond(lattice: Lattice, branch: str) -> tuple[str, ...]:
 
 
 def effective(placed: PlacedElement, values: Values) -> dict[str, dict[str, Any]]:
-    """Parameter groups of an occurrence (definition, overrides) with ``values`` applied."""
+    """Parameter groups of an occurrence (definition, overrides) with ``values`` applied.
+
+    A value of a bend's ``Kn0`` (or ``Kn0L``) gives its field, 0 included: the reference field its angle
+    implies is for a bend whose field nothing gives (ADR 0003).
+    """
     groups: dict[str, dict[str, Any]] = {}
     for name in GROUP_TYPES:
         group = getattr(placed.element, name, None)
@@ -218,6 +224,8 @@ def effective(placed: PlacedElement, values: Values) -> dict[str, dict[str, Any]
         if occurrence == placed.id:
             group, _, parameter = path.partition(".")
             groups.setdefault(group, {})[parameter] = value
+            if placed.kind is ElementKind.BEND and path in _DIPOLE_FIELDS:
+                groups.setdefault("BendP", {})["Kn0_from_g_ref"] = False
     return groups
 
 

@@ -14,7 +14,7 @@ from dataclasses import dataclass
 
 from eicvibe.domain.lattice import Lattice
 from eicvibe.domain.machine import MachineRegistry
-from eicvibe.domain.machine.power import design_value, magnet_current, rigidity, total_strengths
+from eicvibe.domain.machine.power import design_value, magnet_current, rigidity_at, total_strengths
 from eicvibe.domain.machine.registry import Channel, ChannelRole
 
 Values = dict[tuple[str, str], float]
@@ -126,11 +126,7 @@ class MachineSettings:
             calibration = binding.calibration
             if calibration is None:
                 return value
-            rho = (
-                rigidity(self.lattice, self.lattice.placement(occurrence).branch_id)
-                if calibration.normalized
-                else None
-            )
+            rho = rigidity_at(self.lattice, occurrence) if calibration.normalized else None
             low, high = channel.control_limits or WIDE
             try:
                 return calibration.to_engineering(value, low, high, rho)
@@ -202,11 +198,7 @@ class MachineSettings:
                 if calibration is None:
                     total += value
                 else:
-                    rho = (
-                        rigidity(self.lattice, self.lattice.placement(key[0]).branch_id)
-                        if calibration.normalized
-                        else None
-                    )
+                    rho = rigidity_at(self.lattice, key[0]) if calibration.normalized else None
                     total += calibration.to_model(value, rho)
         if circuits:
             total += total_strengths(self.lattice, circuits, currents).get(key, 0.0)

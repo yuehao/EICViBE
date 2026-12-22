@@ -19,6 +19,10 @@ its layout's reader in :mod:`.magnet_tables`) and rules that say which database 
 The first rule that selects a supply's first magnet and finds its row gives the supply its transfer
 function and limits; a supply keeps its sign (unipolar or bipolar). Supplies in branches the rules
 cover that no rule gives keep their placeholders.
+
+What people put in the power file since is kept, and reported: a circuit whose transfer function is
+measured, or a service's, stays as it is, and so do limits that are neither the ones a folder starts
+with (:func:`~.machine.describe`) nor the databases' (unless asked for the databases': ``limits``).
 """
 
 import fnmatch
@@ -35,10 +39,11 @@ from eicvibe.domain.machine.power import (
     magnet_current,
 )
 from eicvibe.engines.convert import reference
-from eicvibe.store import Machine, load_machine
-from eicvibe.store.device_files import set_supplies
-from eicvibe.store.recipe import MagnetRule, Recipe, designs_folder, read_recipe
+from eicvibe.store import FileError, Machine, edited, load_machine
+from eicvibe.store.device_files import power_entries, set_supplies
+from eicvibe.store.recipe import IMPORT_FILE, MagnetRule, Recipe, designs_folder, read_recipe
 
+from .machine import describe
 from .magnet_tables import (
     MagnetDesign,
     read_preinjector_magnets,
@@ -53,6 +58,8 @@ READERS = {
 }
 _UNITS = {"dipole": "T", "solenoid": "T", "quadrupole": "T/m", "sextupole": "T/m^2", "corrector": "T m"}
 _WIDE = (-1e12, 1e12)
+#: Sources of transfer functions the databases' never replace.
+_MEASURED = ("measured", "service")
 #: A row checked against a magnet's field (``in_order``) agrees with it to this (tables round).
 SAME_FIELD = 1e-2
 
@@ -91,15 +98,27 @@ class MagnetPlan:
     checks: list[Check] = field(default_factory=list)
     left: list[str] = field(default_factory=list)
     """Supplies in the rules' branches that keep their placeholders, by key."""
+    measured: dict[str, list[str]] = field(default_factory=dict)
+    """The power file's measured transfer functions (and a service's), never replaced, each with the
+    circuits the databases know that keep it, and their limits."""
+    limits: list[str] = field(default_factory=list)
+    """Limits people set that stay, each with what the databases give: in words."""
 
 
-def magnet_plan(machine: Machine, recipe: Recipe) -> MagnetPlan:
-    """The transfer functions and limits the recipe's databases and rules give the machine's supplies."""
+def magnet_plan(machine: Machine, recipe: Recipe, *, limits: bool = False) -> MagnetPlan:
+    """The transfer functions and limits the recipe's databases and rules give the machine's supplies.
+
+    What people measured stays, and so do the limits they set, unless ``limits`` (see the module).
+    """
     if recipe.magnets is None:
         raise ValueError("the import recipe has no magnets")
     chooser = _Chooser(machine.lattice, designs_folder(machine.folder, recipe), recipe)
-    plan = MagnetPlan()
+    entries, library = power_entries(machine.folder)
+    plan = MagnetPlan(measured={name: [] for name, source in library.items() if source in _MEASURED})
     lattice = machine.lattice
+    first = {  # the limits a folder starts with
+        (s.key, c.plane): tuple(c.limits) for s in describe(lattice, recipe).supplies for c in s.circuits
+    }
     for supply in machine.description.supplies:
         for circuit in supply.circuits:
             placed = lattice.placement(circuit.magnets[0].occurrences[0])
@@ -110,6 +129,11 @@ def magnet_plan(machine: Machine, recipe: Recipe) -> MagnetPlan:
                 continue
             rule, design = choice
             name = _template(rule.transfer, design)
+            where = supply.key if circuit.plane is None else f"{supply.key} {circuit.plane}"
+            have = entries[supply.key, circuit.plane]
+            if have.source in _MEASURED:
+                plan.measured.setdefault(have.transfer or f"{where}'s own", []).append(where)
+                continue
             if name not in plan.transfers:
                 plan.transfers[name] = (_transfer(design), design.note)
             transfer = plan.transfers[name][0]
@@ -123,25 +147,39 @@ def magnet_plan(machine: Machine, recipe: Recipe) -> MagnetPlan:
                 maximum = 2.0 * max(ours, theirs or 0.0)
                 why = "twice its design current" if ours else "twice its designers' current"
             top = _round_up(maximum)
-            limits = (-top if circuit.limits[0] < 0 else 0.0, top)
-            plan.assignments.append(Assignment(supply.key, circuit.plane, name, limits, why))
+            given = (-top if circuit.limits[0] < 0 else 0.0, top)
+            started = have.source == "placeholder" and have.limits == first.get((supply.key, circuit.plane))
+            if have.limits != given and not started and not limits:
+                plan.limits.append(
+                    f"{where}: [{have.limits[0]:g}, {have.limits[1]:g}] A; the databases give "
+                    f"[{given[0]:g}, {given[1]:g}] ({why})"
+                )
+                given, why = have.limits, "as the power file has them"
+            plan.assignments.append(Assignment(supply.key, circuit.plane, name, given, why))
     return plan
 
 
-def apply_magnets(folder: str | Path, recipe: Recipe | None = None) -> tuple[Path, MagnetPlan]:
+def apply_magnets(
+    folder: str | Path, recipe: Recipe | None = None, *, limits: bool = False
+) -> tuple[Path, MagnetPlan]:
     """Give a machine folder's supplies the transfer functions and limits its recipe's databases give,
-    in its power file, in place (nothing else changes). Returns the file and the plan."""
+    in its power file, in place (nothing else changes; what people measured or set is kept:
+    :func:`magnet_plan`). Returns the file and the plan."""
     folder = Path(folder)
     recipe = recipe or read_recipe(folder)
-    plan = magnet_plan(load_machine(folder), recipe)
+    plan = magnet_plan(load_machine(folder), recipe, limits=limits)
+    transfers = {name: given for name, given in plan.transfers.items() if name not in plan.measured}
     circuits = {(a.supply, a.plane): (a.transfer, a.limits) for a in plan.assignments}
-    return set_supplies(folder, plan.transfers, circuits), plan
+    with edited(folder) as draft:
+        path = set_supplies(draft, transfers, circuits).relative_to(draft)
+    return folder / path, plan
 
 
 def magnets_report(plan: MagnetPlan) -> list[str]:
     lines = [f"{len(plan.assignments)} circuits, {len(plan.transfers)} transfer functions"]
     for name, (transfer, note) in plan.transfers.items():
-        lines.append(f"  {name}: {transfer.coefficients[1]:.6g} {transfer.field_unit}/A ({note})")
+        if name not in plan.measured:
+            lines.append(f"  {name}: {transfer.coefficients[1]:.6g} {transfer.field_unit}/A ({note})")
     differ = [c for c in plan.checks if c.difference > 2e-3]
     lines.append(
         f"design currents against the databases': {len(plan.checks) - len(differ)} agree to 2e-3, "
@@ -149,6 +187,13 @@ def magnets_report(plan: MagnetPlan) -> list[str]:
     )
     lines += [f"  {c.magnet}: {c.ours:.4g} A, the database's {c.note} {c.theirs:.4g} A" for c in differ]
     lines.append(f"{len(plan.left)} supplies keep their placeholders (no row in the databases)")
+    for name, circuits in plan.measured.items():
+        if circuits:
+            some = ", ".join(circuits[:3]) + (", ..." if len(circuits) > 3 else "")
+            lines.append(f"{name} is measured: {len(circuits)} circuits keep it and their limits ({some})")
+    if plan.limits:
+        lines.append(f"{len(plan.limits)} circuits keep the limits people set (--limits: the databases'):")
+        lines += [f"  {kept}" for kept in plan.limits]
     return lines
 
 
@@ -161,9 +206,10 @@ class _Chooser:
         self.rows: dict[str, list[MagnetDesign]] = {}
         for key, database in recipe.magnets.databases.items():
             path = designs / database.workbook
-            if path.is_file():
-                options = database.model_extra or {}
-                self.rows[key] = READERS[database.layout](path, **options)
+            if not path.is_file():
+                raise FileError(path, f"no such workbook; {IMPORT_FILE} gives it as magnets database {key}")
+            options = database.model_extra or {}
+            self.rows[key] = READERS[database.layout](path, **options)
         self.in_order: dict[int, dict[str, MagnetDesign]] = {}
         for k, rule in enumerate(self.rules):
             if rule.in_order is not None and rule.in_order.database in self.rows:

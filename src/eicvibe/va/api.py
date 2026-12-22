@@ -490,9 +490,11 @@ class RampView(BaseModel):
     porch: float = Field(description="s at injection before the ramp, in the designers' cycle")
     flattop: float = Field(description="s at the extraction energy before extraction")
     cycle_time: float = Field(description="s, the designers' whole cycle")
-    period: float = Field(description="s, a turn")
+    period: float = Field(description="s, a turn at injection (turns shorten as a beam below c speeds up)")
     flattop_turn: int = Field(description="Turns from the ramp's start to the flattop")
     extraction_turn: int = Field(description="Turns from the ramp's start to extraction")
+    flattop_time: float = Field(description="s from the ramp's start to the flattop, its turns added up")
+    extraction_time: float = Field(description="s from the ramp's start to extraction")
     source: dict[str, Any]
     program: RampProgram
     cycle: dict[str, Any] | None = Field(

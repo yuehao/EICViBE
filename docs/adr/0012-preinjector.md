@@ -1,6 +1,6 @@
 # ADR 0012: The EIN preinjector: represented from the cathode, tracked by an injector code
 
-Status: accepted in part (2026-10-13; the gun as an element, 2026-10-14): its representation and the beam it delivers; the code that tracks it is not chosen yet. Scope: `eicvibe.importers.parmela`, `eicvibe.machines.preinjector`, the EIN machine (`eicvibe.machines.ein`), magnet fields in the lattice (amends ADR 0001), beams in the machine files (amends ADR 0005), what the lattice engines take (ADR 0006), and route runs (ADR 0007). Amended by ADR 0020 (2026-11-11): the EIN's facts named here moved from `eicvibe.machines` to its machine folder's `import.yaml`.
+Status: accepted in part (2026-10-13; the gun as an element, 2026-10-14): its representation and the beam it delivers; the code that tracks it is not chosen yet. Scope: `eicvibe.importers.parmela`, `eicvibe.machines.preinjector`, the EIN machine (`eicvibe.machines.ein`), magnet fields in the lattice (amends ADR 0001), beams in the machine files (amends ADR 0005), what the lattice engines take (ADR 0006), and route runs (ADR 0007). Amended by ADR 0020 (2026-11-11): the EIN's facts named here moved from `eicvibe.machines` to its machine folder's `import.yaml`. Amended 2026-12-18: the rr18 release (below).
 
 ## Context
 
@@ -32,6 +32,28 @@ The lattice engines (Xsuite, TrackPad) cannot track it. The beam starts at rest 
 - Both engines refuse it, for its fields; the machine's optics and the viewer say so.
 - The delivered beam reproduces PARMELA's interface to 1 %; a route from the LTR shoots samples of it at 1.7 nC.
 - Added to a machine folder, it leaves every branch file as it was and only adds to the device and naming files.
+
+## Amended 2026-12-18: the rr18 release
+
+The designer's rr18 release (einlattices 31f6a6e, `Preinjector/README.md`) replaced rr6. It has a FODO linac after one triplet, a quadrupole added to the spin line, the gun line and Wien filters rearranged, and room for the ChDR between the L- and S-band sections. Its files are `lattice/lattice_rr18.xlsx` (survey, settings, sources), `lattice/gun_diag.xlsx`, `lattice/Spin_diag.xlsx` and `parmela/rr18.inp`. The field maps are now in `parmela/`. rr6 moved to `legacy/`. The reader takes the new layout without knowing the version:
+
+- **The survey's area prefix is `pre`.** The gun survey still names its elements `prj-`: they take the main survey's prefix (an `info: renamed` note).
+- **Each solenoid coil is its own survey row, with its own name** (`pre-sol170`, `pre-sol175`), so no `:1`, `:2` suffixes are needed. The Wien filters are named (`pre-wien255`), so `wf` is no longer chosen.
+- **A travelling-wave structure is one row** (`pre-trw1567`): the coupler cell and the TRWAVE pieces, merged. Its voltage is the deck's amplitude over the length of its TRWAVE pieces (`L_active`, 2.9554551 m), not the row's.
+- **BPM rows have a length (0.1 cm)**, as do the gun line's steerer, quadrupole corrector, BPM and YAG screen.
+- **The gun line has an ICT**: an instrument tagged `CURRENT_MONITOR`, not a BPM (with `SCREEN`, `FARADAY_CUP` and `POLARIMETER`). Its cup is spelled `faraday`.
+- **The spin survey has headings** (`n`, `Naming`, ...): its columns are found by them. It leaves the spaces 225 to 235 cm and 245 to 247 cm without rows: they become drifts, with a `warning: gaps` note. Its last rows give no coordinates.
+- **Kinds the reader does not know** in the gun and spin lines are kept as drifts, with a warning, so that what follows stays where the survey puts it.
+
+rr18's main line is 76.76491 m, as rr6's: 16 solenoid coils, 18 quadrupoles, 17 cavities, 23 BPMs and 29 steerers. Its gun is 0.247 m (a first steerer at 24.7 cm). The floor matches the survey's lengths at the LTR, the Faraday cup (1.3 mm) and the Mott polarimeter (to the survey's last coordinates).
+
+Found in the files, for the designer:
+- The survey's last row (`pre-dt7647`, 34.3 cm, "<- to LTR") moves its X and Z only 5 cm. Its end is 29.3 cm short of its own s. The lattice follows the lengths.
+- The settings sheet gives the S-band amplitude as 18.042, and the README says it was raised. The deck's TRWAVE is still 17.8 MV/m. The lattice takes the deck's.
+- The gun survey puts its valve and Faraday cup at s 277.1 cm, but at the coordinates of its end (291.84 cm). Its requirement sheet still gives the gun line's solenoid as 173 G.
+- The spin survey's requirement sheet gives the kicker's beam a 3.8 MeV kinetic energy. The spin line still takes the gun's reference field (above).
+- There is no rr18 beam at the LTR yet: the machine delivers rr6's (`legacy/rr_6_afterlinac_wk_jun13_1p7nC.dat`).
+- The magnet table of the parameter database (July 2025) is rr6's. Its rows serve as types (ADR 0014; the recipe's rules). Under that table's 150 A supplies, rr18's first triplet quadrupole needs 151.2 A.
 
 ## Sources
 

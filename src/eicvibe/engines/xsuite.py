@@ -26,6 +26,7 @@ it (``eicvibe-engine serve --xsuite-context``, ADR 0015).
 """
 
 import itertools
+import math
 import os
 from collections import defaultdict
 from collections.abc import Sequence
@@ -36,7 +37,7 @@ from functools import cache
 from importlib.metadata import PackageNotFoundError, version
 from typing import Any
 
-from eicvibe.domain.lattice import ElementKind, Lattice, PlacedElement
+from eicvibe.domain.lattice import ElementKind, Lattice, PlacedElement, rf_voltage
 
 from .adapter import Changes, EngineAdapter, EngineSession
 from .contracts import (
@@ -63,6 +64,7 @@ from .convert import (
     C_LIGHT,
     bend_edges,
     bend_field,
+    bend_kick,
     common_tilt,
     displacement,
     highest_order,
@@ -70,6 +72,7 @@ from .convert import (
     patch_frame,
     per_length,
     reference,
+    reference_along,
     rf_frequency,
     rf_phase,
 )
@@ -131,6 +134,10 @@ class XsuiteEngine(EngineAdapter):
                 Effect.RADIATION_DAMPING: Support.NATIVE,
                 Effect.QUANTUM_EXCITATION: Support.NATIVE,
             },
+            computation_gaps={  # its twiss refuses a stochastic radiation model; its orbit search fails
+                Computation.OPTICS: frozenset({Effect.QUANTUM_EXCITATION}),
+                Computation.ORBIT: frozenset({Effect.QUANTUM_EXCITATION}),
+            },
             time_scales={
                 TimeScale.EQUILIBRIUM: Support.NATIVE,
                 TimeScale.SINGLE_PASS: Support.NATIVE,
@@ -149,6 +156,8 @@ class XsuiteEngine(EngineAdapter):
                 TimeScale.CYCLE.value: "tracking with a moving reference and settings, turn by turn; "
                 "optics as quasi-static snapshots (model.quasi_static)",
                 Effect.QUANTUM_EXCITATION.value: "tracking only",
+                "optics.quantum_excitation": "random: no closed orbit or optics; leave it out of them",
+                "orbit.quantum_excitation": "random: no closed orbit or optics; leave it out of them",
             },
         )
 
@@ -281,6 +290,15 @@ class XsuiteSession(EngineSession):
     ) -> None:
         super().__init__(capabilities, lattice, branch, options, values)
         self._particle = reference(NAME, lattice, self.branch)
+        self._along = reference_along(NAME, lattice, self.branch)
+        along = self._along
+        self._accelerations = {
+            o: (along.pc_out(o) - along.pc_in(o), along.pc_in(o) / along.pc_out(o)) for o in along.gains()
+        }
+        """A line's cavities that change its design reference (ADR 0023): occurrence -> its momentum change
+        (eV) and its momentum before over after. Each is the cavity, Xsuite's reference energy increase
+        and a linear map that, with the RF off, damps the transverse momenta as the reference's grows."""
+        self._ratios = {f"{o}.damp": ratio for o, (_, ratio) in self._accelerations.items()}
         self._revolution = (
             self._particle["beta0"] * C_LIGHT / self.layout.length if self.layout.length else 0.0
         )
@@ -296,7 +314,9 @@ class XsuiteSession(EngineSession):
         monitors = monitors or {}
         names, elements = [], []
         for placed in self.layout.placements:
-            pieces = _pieces(placed, effective(placed, self.values), self._revolution)
+            pieces = _pieces(
+                placed, effective(placed, self.values), self._revolution, self._accelerations.get(placed.id)
+            )
             names += [name for name, _ in pieces]
             elements += [element for _, element in pieces]
             self._pieces[placed.id] = [name for name, _ in pieces]
@@ -323,7 +343,9 @@ class XsuiteSession(EngineSession):
         for occurrence, paths in changes.items():
             placed = self.lattice.placement(occurrence)
             self.values.update({(occurrence, p): v for p, v in paths.items()})
-            pieces = _pieces(placed, effective(placed, self.values), self._revolution)
+            pieces = _pieces(
+                placed, effective(placed, self.values), self._revolution, self._accelerations.get(occurrence)
+            )
             if [n for n, _ in pieces] != self._pieces[occurrence]:
                 raise UnsupportedRequest(
                     NAME, [f"{placed.name}: the change alters its structure; open a new session"]
@@ -370,9 +392,7 @@ class XsuiteSession(EngineSession):
                 line = self._line(options, monitors, context)
                 _radiation(line, options)
                 if not longitudinal:
-                    for element in line.elements:
-                        if isinstance(element, xt.Cavity):
-                            element.voltage = 0.0
+                    _transverse(line, self._ratios)
             kept = _Monitored(line, monitors, turns, particles, longitudinal, context)
         self._kept[key] = kept  # the most recent last
         while len(self._kept) > _KEPT * len(self._contexts):
@@ -387,7 +407,9 @@ class XsuiteSession(EngineSession):
             placed = self.lattice.placement(occurrence)
             if placed.kind is ElementKind.RFCAVITY and not longitudinal:
                 continue  # its voltage stays 0: the RF does not act
-            pieces = _pieces(placed, effective(placed, merged), self._revolution)
+            pieces = _pieces(
+                placed, effective(placed, merged), self._revolution, self._accelerations.get(occurrence)
+            )
             if [n for n, _ in pieces] != self._pieces[occurrence]:
                 raise UnsupportedRequest(NAME, [f"{placed.name}: the change alters its structure"])
             for name, element in pieces:
@@ -414,7 +436,9 @@ class XsuiteSession(EngineSession):
                 continue  # its voltage stays 0: the RF does not act
 
             def made(values, placed=placed):
-                pieces = _pieces(placed, effective(placed, values), self._revolution)
+                pieces = _pieces(
+                    placed, effective(placed, values), self._revolution, self._accelerations.get(placed.id)
+                )
                 if [n for n, _ in pieces] != self._pieces[placed.id]:
                     raise UnsupportedRequest(NAME, [f"{placed.name}: the change alters its structure"])
                 return {name: _fields(element) for name, element in pieces}
@@ -451,12 +475,15 @@ class XsuiteSession(EngineSession):
         options = request.options
         _radiation(self.line, options)
         method = self._method(options)
-        if self.layout.periodic and not partial:
-            table = self.line.twiss(method=method)
-        else:
-            first = self._pieces[occurrences[0]][0]
-            init = _twiss_init(self.line, request.initial, first)
-            table = self.line.twiss(start=first, end=self._exit[occurrences[-1]], init=init, method=method)
+        with _rf(self.line, method == "6d" or not self._ratios, self._ratios):
+            if self.layout.periodic and not partial:
+                table = self.line.twiss(method=method)
+            else:
+                first = self._pieces[occurrences[0]][0]
+                local = self._local(occurrences[0]) if method == "6d" else None
+                init = _twiss_init(self.line, request.initial, first, local)
+                end = self._exit[occurrences[-1]]
+                table = self.line.twiss(start=first, end=end, init=init, method=method)
         rows = {name: i for i, name in enumerate(table.name)}
         exits = [rows[self._exit[o]] + 1 for o in occurrences]
 
@@ -527,13 +554,19 @@ class XsuiteSession(EngineSession):
             positions = {name: i for i, name in enumerate(self.line.element_names)}
             first = positions[self._pieces[occurrences[0]][0]]
             stop = positions[self._exit[occurrences[-1]]] + 1
-            with _rf(self.line, longitudinal):
+            with _rf(self.line, longitudinal, self._ratios):
                 if self.layout.periodic and not partial:  # 6D: the RF sets the momentum
                     particle = self.line.find_closed_orbit().copy()
                 else:
                     x, px, y, py, zeta, delta = request.initial or (0.0, 0.0, 0.0, 0.0, 0.0, request.delta)
                     particle = self.line.build_particles(
-                        x=[x], px=[px], y=[y], py=[py], zeta=[zeta], delta=[delta]
+                        particle_ref=self._local(occurrences[0]) if longitudinal else None,
+                        x=[x],
+                        px=[px],
+                        y=[y],
+                        py=[py],
+                        zeta=[zeta],
+                        delta=[delta],
                     )
                 if partial:
                     self.line.track(
@@ -570,9 +603,7 @@ class XsuiteSession(EngineSession):
         line = self._line(options, monitors)
         _radiation(line, options)
         if Effect.LONGITUDINAL not in options.effects:
-            for element in line.elements:
-                if isinstance(element, xt.Cavity):
-                    element.voltage = 0.0
+            _transverse(line, self._ratios)
         columns = list(zip(*request.particles, strict=True))
         particles = line.build_particles(
             x=columns[0], px=columns[1], y=columns[2], py=columns[3], zeta=columns[4], delta=columns[5]
@@ -676,7 +707,7 @@ class XsuiteSession(EngineSession):
         and y and counts (``[point, turn]``), and the final coordinates and losses, by particle."""
         line, monitors = kept.line, kept.monitors
         c = coordinates.T
-        reference = None
+        reference = self._local(occurrences[0]) if kept.longitudinal else None
         if momentum is not None:
             ref = self._particle
             reference = xt.Particles(p0c=float(momentum[0]), mass0=ref["mass"], q0=ref["charge"])
@@ -700,18 +731,37 @@ class XsuiteSession(EngineSession):
                 moved |= momentum[1:] != momentum[:-1]
             moves = [0, *(int(t) + 1 for t in np.flatnonzero(moved)), turns]
             fields, rebuilt = self._ramp_fields(line, ramps, longitudinal)
-            for here, there in itertools.pairwise(moves):
-                if momentum is not None and here > 0:
-                    particles.update_p0c_and_energy_deviations(p0c=float(momentum[here]), update_pxpy=True)
-                f = fractions[:, here]
-                for element, field, base, deltas in fields:
-                    _assign(element, field, base + sum(f[r] * delta for r, delta in deltas))
-                if rebuilt:
-                    values: dict[tuple[str, str], float] = {}
-                    for ramp in ramps:
-                        values |= ramp.at(here)
-                    self._set(line, {k: v for k, v in values.items() if k[0] in rebuilt}, longitudinal)
-                line.track(particles, num_turns=there - here)
+            # With a moving reference each cavity keeps its harmonic number: its frequency follows the
+            # revolution's, beta c / L, from what it was built with at the session's beta0.
+            cavities = (
+                [(e, float(e.frequency)) for e in line.elements if isinstance(e, xt.Cavity)]
+                if momentum is not None
+                else []
+            )
+            mass, beta_ref = self._particle["mass"], self._particle["beta0"]
+            try:
+                for here, there in itertools.pairwise(moves):
+                    if momentum is not None and here > 0:
+                        particles.update_p0c_and_energy_deviations(
+                            p0c=float(momentum[here]), update_pxpy=True
+                        )
+                    f = fractions[:, here]
+                    for element, field, base, deltas in fields:
+                        _assign(element, field, base + sum(f[r] * delta for r, delta in deltas))
+                    if rebuilt:
+                        values: dict[tuple[str, str], float] = {}
+                        for ramp in ramps:
+                            values |= ramp.at(here)
+                        self._set(line, {k: v for k, v in values.items() if k[0] in rebuilt}, longitudinal)
+                    if cavities:
+                        p = float(momentum[here])
+                        scale = p / math.hypot(p, mass) / beta_ref
+                        for cavity, frequency in cavities:
+                            cavity.frequency = frequency * scale
+                    line.track(particles, num_turns=there - here)
+            finally:
+                for cavity, frequency in cavities:
+                    cavity.frequency = frequency
         else:
             line.track(particles, num_turns=turns)
         _wait(kept.context)  # the GPU done before its monitors are read
@@ -720,6 +770,14 @@ class XsuiteSession(EngineSession):
         order = np.argsort(host("particle_id"))
         final = np.column_stack([host(k)[order] for k in ("x", "px", "y", "py", "zeta", "delta")])
         return x, y, count, final, host("state")[order] <= 0
+
+    def _local(self, occurrence: str):
+        """The design reference where ``occurrence`` starts, for particles put there with the RF on; None
+        where it is the branch's own (ADR 0023)."""
+        pc = self._along.pc_in(occurrence)
+        if pc == self._particle["pc"]:
+            return None
+        return xt.Particles(p0c=pc, mass0=self._particle["mass"], q0=self._particle["charge"])
 
     def close(self) -> None:
         self.line = None
@@ -785,17 +843,35 @@ def _configure(line, options: Options) -> None:
 
 
 @contextmanager
-def _rf(line, on: bool):
-    """The line's RF cavities as they are, or switched off for a transverse computation."""
-    cavities = [] if on else [e for e in line.elements if isinstance(e, xt.Cavity)]
-    voltages = [c.voltage for c in cavities]
-    for cavity in cavities:
-        cavity.voltage = 0.0
+def _rf(line, on: bool, ratios: dict[str, float] | None = None):
+    """The line's RF cavities as they are, or off for a transverse computation (:func:`_transverse`)."""
+    saved = [] if on else _transverse(line, ratios or {})
     try:
         yield
     finally:
-        for cavity, voltage in zip(cavities, voltages, strict=True):
-            cavity.voltage = voltage
+        for element, field, value in saved:
+            _assign(element, field, value)
+
+
+def _transverse(line, ratios: dict[str, float]) -> list[tuple[Any, str, Any]]:
+    """Switch the RF off: its cavities at no voltage. A line that accelerates then has its design
+    reference's acceleration (ADR 0023): every particle keeps its momentum deviation, as if each cavity
+    gave it the reference's gain, and its transverse momenta shrink as the reference's grows (the maps
+    after the cavities, by ``ratios``: momentum before over after), Xsuite's reference left as it was.
+    Returns what was there, to restore."""
+    saved = []
+    for name, element in zip(line.element_names, line.elements, strict=True):
+        if isinstance(element, xt.Cavity):
+            saved.append((element, "voltage", element.voltage))
+            element.voltage = 0.0
+        elif name in ratios:
+            saved.append((element, "m1", np.array(_nplike(element.m1))))
+            r = ratios[name]
+            _assign(element, "m1", np.diag([1.0, r, 1.0, r, 1.0, 1.0]))
+        elif isinstance(element, xt.ReferenceEnergyIncrease):
+            saved.append((element, "Delta_p0c", element.Delta_p0c))
+            element.Delta_p0c = 0.0
+    return saved
 
 
 def _radiation(line, options: Options) -> None:
@@ -810,10 +886,11 @@ def _radiation(line, options: Options) -> None:
         line.configure_radiation(model=None)
 
 
-def _twiss_init(line, start: TwissInit, element: str | None = None):
+def _twiss_init(line, start: TwissInit, element: str | None = None, particle_ref=None):
     return xt.TwissInit(
         element_name=element or line.element_names[0],
         line=line,
+        particle_ref=particle_ref,
         betx=start.beta_x,
         alfx=start.alpha_x,
         bety=start.beta_y,
@@ -893,7 +970,12 @@ def _misalignment(groups: dict[str, Any], tilt: float = 0.0, length: float = 0.0
     }
 
 
-def _pieces(placed: PlacedElement, groups: dict[str, Any], revolution: float) -> list[tuple[str, Any]]:
+def _pieces(
+    placed: PlacedElement,
+    groups: dict[str, Any],
+    revolution: float,
+    acceleration: tuple[float, float] | None = None,
+) -> list[tuple[str, Any]]:
     """The Xsuite elements of one occurrence, the last one named with its id."""
     oid, kind, length = placed.id, placed.kind, placed.length
     mm = groups.get("MagneticMultipoleP", {})
@@ -932,8 +1014,20 @@ def _pieces(placed: PlacedElement, groups: dict[str, Any], revolution: float) ->
         rf = groups.get("RFP", {})
         frequency = rf_frequency(NAME, placed.name, rf, revolution)
         phase = rf_phase(NAME, placed.name, rf)
-        cavity = xt.Cavity(voltage=rf.get("voltage", 0.0), frequency=frequency, phase=phase)
-        return _centred(oid, length, cavity)
+        cavity = xt.Cavity(voltage=rf_voltage(rf, length), frequency=frequency, phase=phase)
+        if acceleration is None:
+            return _centred(oid, length, cavity)
+        # A line's design reference gains energy where the cavity's kick is (ADR 0023): Xsuite's reference
+        # moves there, and the map that damps the transverse momenta with the RF off acts there too.
+        change, _ = acceleration
+        kick = [
+            (f"{oid}.kick", cavity),
+            (f"{oid}.ref", xt.ReferenceEnergyIncrease(Delta_p0c=change)),
+            (f"{oid}.damp", xt.FirstOrderTaylorMap(length=0.0, m1=np.eye(6))),
+        ]
+        if length == 0.0:
+            return kick
+        return [(f"{oid}.in", xt.Drift(length=length / 2)), *kick, (oid, xt.Drift(length=length / 2))]
     if kind is ElementKind.PATCH:
         return _patch(oid, groups.get("PatchP", {}))
     raise UnsupportedRequest(NAME, [f"{placed.name}: element kind {kind.value}"])
@@ -957,7 +1051,7 @@ def _bend(oid: str, length: float, groups: dict[str, Any], mm: dict[str, Any]) -
     shifts = _misalignment(groups, bp.get("tilt_ref", 0.0), length)
     if length == 0.0:
         knl, ksl = _orders(mm, 0.0)
-        knl[0] = knl[0] or angle
+        knl[0] = bend_kick(bp, mm, 0.0)
         return [(oid, xt.Multipole(knl=knl, ksl=ksl, hxl=angle, **shifts))]
     if per_length(mm, "Ks", 1, length):
         raise UnsupportedRequest(NAME, ["a skew gradient in a bend is not converted yet"])

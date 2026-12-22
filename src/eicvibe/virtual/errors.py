@@ -400,6 +400,9 @@ class VirtualBpms:
         self._unique = len(unique)
         self.particles = particles
         self.charge = charge
+        self.resolution: np.ndarray | None = None
+        """Each reading's own turn-by-turn resolution (mm), where its BPM's electronics give one
+        (ADR 0022); None: the model's for every BPM."""
         self.earlier: list[dict[str, Any]] = []
         """The errors read with before each :meth:`remodel`, and the turn (or shot) they ended."""
         self._draw(model)
@@ -443,8 +446,9 @@ class VirtualBpms:
     def read(self, x: np.ndarray, y: np.ndarray, count: np.ndarray) -> tuple[np.ndarray, ...]:
         """Turn-by-turn readings of centroids ``[bpm, n]`` (m): mm, through the BPMs' errors, noisier as
         the beam thins; with the intensity (nC) and status of each."""
+        resolution = self.model.resolution if self.resolution is None else self.resolution[:, None]
         with np.errstate(divide="ignore", invalid="ignore"):
-            noise = self.model.resolution * np.sqrt(self.particles / count)
+            noise = resolution * np.sqrt(self.particles / count)
         readings = [
             value + noise * self._noise.standard_normal(value.shape) for value in self.systematic(x, y, count)
         ]

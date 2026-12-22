@@ -133,10 +133,18 @@ def test_settings_ramp_in_so_the_orbit_moves_without_ringing(demo, tmp_path):
     corrector = next(p.id for p in lattice.layout("ring").placements if p.kind is ElementKind.KICKER)
     key = (corrector, "MagneticMultipoleP.Kn0L")
     ringing = {}
+    # One particle on the closed orbit, without radiation: its quantum excitation alone would shake it by
+    # the beam's whole size.
     for ramp in (0, 256):  # a step, as between engine calls; a ramp, turn by turn
         one = BpmModel(resolution=0.0)
         ring = run(
-            demo, tmp_path / f"ramp{ramp}", bpm=one, beam=Beam(particles=1), turns=None, ramp_turns=ramp
+            demo,
+            tmp_path / f"ramp{ramp}",
+            bpm=one,
+            beam=Beam(particles=1),
+            turns=None,
+            ramp_turns=ramp,
+            effects=frozenset({Effect.LONGITUDINAL}),
         )
         ring.start()
         ring.wait(512)
@@ -249,7 +257,8 @@ def demo_ramp(lattice) -> RampProfile:
 def test_a_ring_ramps_on_command_then_extracts_and_takes_a_fresh_bunch(demo, tmp_path):
     lattice, _, _ = demo
     profile = demo_ramp(lattice)
-    ring = run(demo, tmp_path / "run", ramp=profile, turns=1000, buffer_turns=256)  # shorter than a ramp
+    # Shorter than a ramp; the slow orbit by chunk, not by second, to see the beam's time turn by turn.
+    ring = run(demo, tmp_path / "run", ramp=profile, turns=1000, buffer_turns=256, slow_period=0.0)
     saved_by_then: list[set[str]] = []  # the captures saved when each bunch comes in
     inject = ring._inject
 
@@ -290,15 +299,63 @@ def test_a_ring_ramps_on_command_then_extracts_and_takes_a_fresh_bunch(demo, tmp
     # Saved at extraction, before the ring says it is at injection again and works out the next bunch:
     # whoever sees the ramp extracted finds its capture.
     assert len(saved_by_then) == 2 and "ramp" in saved_by_then[1]
+    # The records' beam time: injection's period before the ramp, the ramp's own turns through it.
+    orbit, timing, period = history.orbit(), ring._ramp_timing(), history.info.revolution_period
+    before, during = orbit.turn < start, (orbit.turn >= start) & (orbit.turn < start + 300)
+    assert orbit.time[before] == pytest.approx(orbit.turn[before] * period, rel=1e-12)
+    expected = start * period + np.array([timing.times[n - start] for n in orbit.turn[during]])
+    assert during.any() and orbit.time[during] == pytest.approx(expected, rel=1e-12)
 
 
-def test_a_ring_ramps_only_with_a_profile_and_an_engine_that_radiates(demo, tmp_path):
+def test_a_ring_ramps_radiating_or_not_and_its_species_says_whether_it_radiates(demo, tmp_path):
+    """Whether a ring radiates is its run's effects, never whether it ramps or has pulses: by default
+    electrons radiate and protons do not. A ring ramps with a profile and its RF, radiating or not."""
+    from eicvibe.virtual.ring import default_effects
+    from tests.engines.test_conformance import proton_ring
+
     lattice, _, _ = demo
+    radiating = {Effect.LONGITUDINAL, Effect.RADIATION_DAMPING, Effect.QUANTUM_EXCITATION}
+    plain = run(demo, tmp_path / "plain")
+    assert plain.options.effects == radiating  # electrons, with neither a ramp nor pulses
     with pytest.raises(ValueError, match="has no ramp profile"):
-        run(demo, tmp_path / "plain").ramp()
+        plain.ramp()
     flat = run(demo, tmp_path / "flat", ramp=demo_ramp(lattice), effects=frozenset({Effect.LONGITUDINAL}))
-    with pytest.raises(ValueError, match="which this run of xsuite leaves out: run the ring with radiation"):
-        flat.ramp()
-    # Both engines radiate (TrackPad since 607dc13): a ring with a profile ramps on either.
+    assert flat.ramp_refusal is None
+    still = run(demo, tmp_path / "still", ramp=demo_ramp(lattice), effects=frozenset())
+    with pytest.raises(ValueError, match="a ramp needs the RF to act"):
+        still.ramp()
+    # Both engines radiate (TrackPad since 607dc13).
     trackpad = run(demo, tmp_path / "trackpad", engine="trackpad", ramp=demo_ramp(lattice))
-    assert trackpad._cannot_ramp() is None and Effect.QUANTUM_EXCITATION in trackpad.options.effects
+    assert trackpad.ramp_refusal is None and trackpad.options.effects == radiating
+    protons, _ = proton_ring(3e9)
+    assert default_effects(protons, protons.layout("ring").id, "xsuite") == {Effect.LONGITUDINAL}
+
+
+def test_a_ramp_that_crosses_transition_takes_the_other_side_of_the_zero_crossing_there(demo, tmp_path):
+    """The stable phase is chosen turn by turn: phi_s below transition, pi - phi_s above it. With a
+    momentum compaction that puts the demo ramp's transition (gamma_t = 1 / sqrt(alpha_c)) half way up, the
+    RF program's phase jumps there, as a synchrotron's RF does."""
+    lattice, _, _ = demo
+    profile = demo_ramp(lattice)
+    ring = run(demo, tmp_path / "run", ramp=profile)
+    timing = ring._ramp_timing()
+    mass = timing.mass
+    middle = timing.at(timing.flattop_turn // 2)["energy"]
+    cavity = next(p.id for p in lattice.layout("ring").placements if p.kind is ElementKind.RFCAVITY)
+    zero = lattice.placement(cavity).element.RFP.zero_phase.value
+    ring._cycle = {
+        "start": 0,
+        "timing": timing,
+        "compaction": (mass / middle) ** 2,
+        "cavities": [(cavity, zero)],
+    }
+    turns = np.arange(timing.flattop_turn)
+    _, values = ring._ramp_values(turns)
+    from eicvibe.engines.convert import ZERO_PHASE
+
+    phase = values[(cavity, "RFP.phase")] + ZERO_PHASE[zero]  # from the zero crossing
+    synchronous = np.array([timing.at(int(n))["phase"] for n in turns])
+    below = np.array([timing.at(int(n))["energy"] for n in turns]) <= middle  # at transition: still below
+    assert below.any() and (~below).any()
+    assert phase[below] == pytest.approx(synchronous[below])
+    assert phase[~below] == pytest.approx(math.pi - synchronous[~below])

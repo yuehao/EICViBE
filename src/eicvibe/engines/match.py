@@ -182,7 +182,9 @@ def match_lines(
     keeps its polarity); beta in each stretch stays below its limit; among the values that meet
     the targets, those closest to the start win. The match succeeds when every target is met
     within ``tolerance`` of its scale (1 % of beta, 0.01 in alpha, 0.1 mm of dispersion, 10 µrad
-    of its slope); values that meet them already are kept as they are.
+    of its slope); values that meet them already are kept as they are. With as many targets as
+    variables or more, the pull towards the start only picks the solution: it is then polished
+    without it, so that the targets are met as closely as they can be.
     """
     from scipy.optimize import least_squares
 
@@ -229,7 +231,7 @@ def match_lines(
             return {k: getattr(there, k) for k in SAME}
         return dict(stretch.targets or {})
 
-    def misses(results: dict[str, OpticsResult], x: np.ndarray) -> np.ndarray:
+    def misses(results: dict[str, OpticsResult], x: np.ndarray, regular: bool = True) -> np.ndarray:
         out, limits_out = [], []
         for stretch in stretches:
             result = results[stretch.name]
@@ -240,8 +242,10 @@ def match_lines(
             if limit is not None:
                 peak = max(max(result.beta_x), max(result.beta_y))
                 limits_out.append(max(0.0, peak - limit) / limit)
-        regular = 1e-3 * (x - x0) / np.maximum(np.abs(x0), 1.0)  # stay close to the start
-        return np.array([*out, *limits_out, *regular])
+        if not regular:
+            return np.array([*out, *limits_out])
+        pull = 1e-3 * (x - x0) / np.maximum(np.abs(x0), 1.0)  # stay close to the start
+        return np.array([*out, *limits_out, *pull])
 
     count = 0
 
@@ -255,7 +259,8 @@ def match_lines(
         before = optics(x0)
         count = sum(len(targets(s, before)) for s in stretches)
         best = SimpleNamespace(x=x0, fun=misses(before, x0))
-        if not met(best):  # matched already: nothing to change
+        solved = not met(best)  # matched already: nothing to change
+        if solved:
             best = least_squares(residuals, x0, bounds=(low, high), x_scale="jac", max_nfev=400)
         rng = np.random.default_rng(1)
         for _ in range(2):  # two more starts if the first ends short of the targets
@@ -266,6 +271,13 @@ def match_lines(
             )
             if trial.cost < best.cost:
                 best = trial
+        if solved and 0 < len(variables) <= count:  # the targets fix the values: meet them as well as can be
+            exact = least_squares(
+                lambda x: misses(optics(x), x, regular=False), best.x, bounds=(low, high), x_scale="jac",
+                max_nfev=200,
+            )  # fmt: skip
+            if np.max(np.abs(exact.fun[:count])) < np.max(np.abs(best.fun[:count])):
+                best = exact
         after = optics(best.x)
     finally:
         for session in sessions.values():

@@ -3,6 +3,7 @@
 import math
 import os
 import tempfile
+from contextlib import closing
 from pathlib import Path
 
 import numpy as np
@@ -147,6 +148,29 @@ def test_an_update_equals_a_new_session(ring):
         session.update({(quad.id, "BendP.angle_ref"): 0.1})
 
 
+def test_a_thin_bend_without_field_leaves_the_beam_straight():
+    """A thin bend gives its angle only while its field is the reference one: not where the lattice says it
+    has none (``Kn0_from_g_ref`` false), nor where a setting puts it at 0."""
+    from eicvibe.domain.lattice import LatticeBuilder, SequentialIds
+
+    def kick(bend: dict, values: dict | None = None) -> float:
+        b = LatticeBuilder("thin", ids=SequentialIds())
+        b.define("BEG", "BeginningEle", ReferenceP={"species_ref": "electron", "pc_ref": 1e9})
+        b.define("B", "Bend", length=0.0, BendP={"angle_ref": 0.01, **bend})
+        b.add_branch("line", "linac", ["BEG", "B"])
+        lattice = b.build()
+        placed = lattice.placement("B_1", branch="line").id
+        settings = {(placed, path): value for path, value in (values or {}).items()}
+        request = OrbitRequest(initial=(0.0,) * 6)
+        with closing(ENGINE.open(lattice, lattice.layout("line").id, request.options, settings)) as session:
+            return session.orbit(request).px[-1]
+
+    assert kick({}) == pytest.approx(0.0, abs=1e-12)
+    assert kick({"Kn0_from_g_ref": False}) == pytest.approx(0.01)
+    assert kick({}, {"MagneticMultipoleP.Kn0L": 0.0}) == pytest.approx(0.01)
+    assert kick({}, {"MagneticMultipoleP.Kn0L": 0.004}) == pytest.approx(0.006)
+
+
 def test_fidelities_and_effects(ring):
     lattice, _ = ring
     standard = ENGINE.open(lattice, "ring").optics(OpticsRequest())
@@ -237,11 +261,14 @@ def ein():
     return load_lattice(EIN / "machine")
 
 
-@pytest.mark.parametrize(("branch", "source"), [("bar", "BAR.madx"), ("rcs", "RCS9GeV40CellV1.madx")])
+@pytest.mark.parametrize(
+    ("branch", "source"),
+    [("bar", "EICVIBE_lattice/madx/BAR.madx"), ("rcs", "einlattices/RCS9GeV/RCS9GeV40CellV3.madx")],
+)
 def test_the_ein_rings_match_madx(ein, branch, source):
     with tempfile.TemporaryDirectory() as folder, madx_module.Madx(stdout=False, command_log=None) as madx:
-        madx.chdir(folder)
-        madx.call(str(EIN / "EICVIBE_lattice" / "madx" / source))
+        madx.chdir(folder)  # the RCS file writes its own twiss, survey and sequence: here
+        madx.call(str(EIN / source))
         madx.use(sequence="ring")
         twiss = madx.twiss()
         table = {k: np.array(twiss[k]) for k in ("s", "betx", "bety", "dx")}
@@ -273,7 +300,8 @@ def test_every_rf_phase_reference_is_converted(zero_phase, phase):
 
     b = LatticeBuilder("rf", ids=SequentialIds())
     b.define("BEG", "BeginningEle", ReferenceP={"species_ref": "electron", "pc_ref": 1e9})
-    rf = {"voltage": 1e6, "frequency": 500e6, "zero_phase": zero_phase, "phase": phase}
+    # The reference kept (dE_ref 0, as a MAD-X line's): the particle's own gain shows (ADR 0023).
+    rf = {"voltage": 1e6, "frequency": 500e6, "zero_phase": zero_phase, "phase": phase, "dE_ref": 0.0}
     b.define("CAV", "RFCavity", length=0.0, RFP=rf)
     b.add_branch("line", "linac", ["BEG", "CAV"])
     six = Options(effects=frozenset({Effect.LONGITUDINAL}))

@@ -34,8 +34,10 @@ def server(tmp_path_factory):
         token = ann.post(f"{VA}/me/tokens", json={"label": "opencode", "kind": "agent"}).json()["token"]
         agent = TestClient(app, headers={"Authorization": f"Bearer {token}"})
         body = {"name": "Ring", "kind": "ring", "target": "ring", "engine": "xsuite", "fidelity": "fast"}
+        # 500 particles: the demo ring's electrons radiate (ADR 0013), and with 50 its tune monitor read
+        # a synchrotron sideband for the tune about half the time (ADR 0023, found on the way).
         machine = admin.post(
-            f"{VA}/machines", json=body | {"particles": 50, "rate": 20000, "ramp_turns": 256}
+            f"{VA}/machines", json=body | {"particles": 500, "rate": 20000, "ramp_turns": 256}
         )
         ring = machine.json()["id"]
         admin.post(f"{VA}/machines/{ring}/start", json={"reason": "for the tests"})

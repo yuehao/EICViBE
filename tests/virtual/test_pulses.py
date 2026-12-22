@@ -215,7 +215,8 @@ def test_an_accumulator_adds_each_bunch_its_line_brings_to_the_stored_one(toy, t
     ).start()  # the first bunch, on its pulses
     ring.wait(60)
     ring.update({q2: -0.29}, reason="the line's quadrupole")  # at once, as a line's magnets settle
-    ring.inject()
+    # On a turn of its own, not whenever the wait returns: the turns around it stay in the buffer.
+    ring.plan(150, "inject")
     ring.wait()
     ring.stop()
     assert ring.error is None and ring.values[q2] == -0.29

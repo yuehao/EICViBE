@@ -134,7 +134,7 @@ def test_a_transfer_lines_trajectory_is_steered_and_bumped():
     machine = load_machine(EIN)
     settings = MachineSettings(machine.lattice, machine.registry, {})
     with MachineModel(settings, "ltr") as line:
-        assert not line.periodic and len(line.bpms) == 15
+        assert not line.periodic and len(line.bpms) == 17
         corrector = line.correctors["x"][2]
         with MachineModel(settings, "ltr", live={corrector.channel: 1.0}) as kicked:
             proposal = correct_orbit(kicked, "x")
@@ -167,9 +167,10 @@ def test_a_horizontal_bump_in_a_ring_with_rf_keeps_the_energy(settings, ring):
 
 @pytest.mark.skipif(not (EIN / "machine.yaml").exists(), reason="EIN machine folder not found")
 def test_a_bump_is_not_driven_off_by_an_energy_residual_the_correctors_barely_move():
-    """At rcs-b12 (6D, RF on) the linear solution closes the bump to 0.4 um, leaving a momentum deviation
-    of 5e-8 that the four correctors move by only 1e-8 per ampere; refining on it asked 11, then 309, then
-    222,000 A, and the engine lost the beam. A step is now kept only if it brings the bump closer."""
+    """At the RCS's third BPM (6D, RF on; rcs-b12 in RCS9GeV40CellV1) the linear solution closes the bump
+    to 0.4 um, leaving a momentum deviation of 5e-8 that the four correctors move by only 1e-8 per ampere;
+    refining on it asked 11, then 309, then 222,000 A, and the engine lost the beam. A step is now kept
+    only if it brings the bump closer."""
     from eicvibe.engines.contracts import Effect, Fidelity, Options
     from eicvibe.store import load_machine
 
@@ -177,7 +178,7 @@ def test_a_bump_is_not_driven_off_by_an_energy_residual_the_correctors_barely_mo
     settings = MachineSettings(machine.lattice, machine.registry, {})
     options = Options(fidelity=Fidelity.STANDARD, effects=frozenset({Effect.LONGITUDINAL}))
     with MachineModel(settings, "rcs", options=options) as rcs:
-        bump = local_bump(rcs, "x", "rcs-b12", 1e-3)
+        bump = local_bump(rcs, "x", rcs.bpms[2].name, 1e-3)
     assert bump.ok and len(bump.changes) == 4
     assert bump.predicted["amplitude"] == pytest.approx(1.0, abs=1e-3) and bump.predicted["leak"] < 1e-3
     assert max(abs(c.change) for c in bump.changes) < 1.0  # amperes, as the response asks

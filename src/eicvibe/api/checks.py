@@ -222,7 +222,9 @@ class RunChecks:
         if found is not None and (tbt is None or found.detuning is not None):
             return found
         flat = Options(fidelity=Fidelity(info.fidelity))
-        run = Options(fidelity=Fidelity(info.fidelity), effects=frozenset(Effect(e) for e in info.effects))
+        # The run's effects but quantum excitation, which, being random, has no closed orbit.
+        effects = frozenset(Effect(e) for e in info.effects) - {Effect.QUANTUM_EXCITATION}
+        run = Options(fidelity=Fidelity(info.fidelity), effects=effects)
         session = self._worker(engine).open_session(lattice, info.branch_id, run, values)
         try:
             optics = session.optics(OpticsRequest(options=flat))

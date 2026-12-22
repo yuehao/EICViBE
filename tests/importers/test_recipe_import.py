@@ -105,6 +105,72 @@ def test_corrections_and_additions_go_onto_the_definitions(machine):
     assert {p.element.BoreP.radius for p in quads if p.name != "qinj"} == {0.03}
 
 
+def test_the_floor_can_stay_with_a_ring_and_place_the_first_branch_back_from_it(tmp_path):
+    from eicvibe.geometry.floor import floor_geometry
+
+    def starts(lattice):
+        geometry = floor_geometry(lattice)
+        return {
+            name: geometry.branches[lattice.layout(name).id].frames[0].entrance for name in ("inj", "ring")
+        }
+
+    by_line = assemble(toy(tmp_path / "a")).lattice
+    by_ring = assemble(toy(tmp_path / "b", RECIPE.replace("branches:\n", "floor: ring\nbranches:\n"))).lattice
+    assert by_ring.branch(by_ring.root_branch).name == "inj"  # still the default branch
+    line, ring = starts(by_line), starts(by_ring)
+    assert line["inj"].r == (0.0, 0.0, 0.0)  # by default the line starts where its file puts it
+    assert ring["ring"].r == pytest.approx((0.0, 0.0, 0.0), abs=1e-9)  # the ring stays at its own
+    assert ring["ring"].angles == pytest.approx((0.0, 0.0, 0.0), abs=1e-12)
+    # The line starts where it must to land on the ring: the same place relative to it as by default.
+    relative = line["ring"].inverse().compose(line["inj"])
+    floor = by_ring.layout("inj").placements[0].element.FloorP
+    assert (floor.x, floor.y, floor.z) == pytest.approx(relative.r, abs=1e-8)
+    assert (floor.theta, floor.phi, floor.psi) == pytest.approx(relative.angles, abs=1e-11)
+    with pytest.raises(ValueError, match="floor: no branch 'rings'"):
+        assemble(toy(tmp_path / "c", RECIPE.replace("branches:\n", "floor: rings\nbranches:\n")))
+
+
+def test_the_floor_can_be_a_survey_frame_tied_at_one_element(tmp_path):
+    """``floor: {at: ...}`` moves the machine as one body so that the element's exit is where a survey
+    has it; a line that changes before it then moves only its start."""
+    from eicvibe.domain.lattice import LatticeBuilder
+    from eicvibe.geometry.floor import floor_geometry
+    from eicvibe.importers.machine import on_floor
+
+    def frames(lattice):
+        geometry = floor_geometry(lattice)
+        placed = lattice.placement("mon", branch="ext")
+        starts = {n: geometry.branches[lattice.layout(n).id].frames[0].entrance for n in ("inj", "ring")}
+        return geometry.branches[placed.branch_id].frames[placed.index].exit, starts
+
+    tie = "floor:\n  at: ext.mon\n  x: 12.5\n  z: -3.25\n  theta: 0.7\nbranches:\n"  # recipes are formatted
+    folder = toy(tmp_path / "a", RECIPE.replace("branches:\n", tie))
+    tied = assemble(folder).lattice
+    mon, starts = frames(tied)
+    assert mon.r == pytest.approx((12.5, 0.0, -3.25), abs=1e-8)
+    assert mon.angles == pytest.approx((0.7, 0.0, 0.0), abs=1e-11)
+    # One body: the ring is where it was relative to the line's start, as by default.
+    _, by_line = frames(assemble(toy(tmp_path / "b")).lattice)
+    relative = by_line["inj"].inverse().compose(by_line["ring"])
+    moved = starts["inj"].inverse().compose(starts["ring"])
+    assert moved.r == pytest.approx(relative.r, abs=1e-8)
+    assert moved.angles == pytest.approx(relative.angles, abs=1e-11)
+
+    builder = LatticeBuilder.from_lattice(tied)
+    drift = next(e for e in tied.elements if e.name == "inj.drift_0")
+    builder.update_element(drift.name, length=drift.length + 0.25)
+    longer = on_floor(builder.build(), recipe_of(folder))
+    mon_after, after = frames(longer)
+    assert mon_after.r == pytest.approx(mon.r, abs=1e-8)  # the tie stays, and the ring with it
+    assert after["ring"].r == pytest.approx(starts["ring"].r, abs=1e-8)
+    assert math.dist(after["inj"].r, starts["inj"].r) == pytest.approx(0.25, abs=1e-8)  # back along it
+
+    refused = (("ring.qf", r"'ring.qf' is placed \d+ times, not once"), ("ext.mons", "is no element"))
+    for at, message in refused:
+        with pytest.raises(ValueError, match=message):
+            assemble(toy(tmp_path / at, RECIPE.replace("branches:\n", tie.replace("ext.mon", at))))
+
+
 def test_a_recipe_naming_nothing_says_so(tmp_path):
     machine = toy(tmp_path, RECIPE.replace("ring.q[fd]", "ring.qx"))
     with pytest.raises(ValueError, match="'ring.qx' matches no element"):
@@ -131,6 +197,70 @@ def test_a_new_folder_then_an_import_again_shows_what_changed(machine):
     assert load_machine(machine).lattice == name_ids(assembled.lattice)
     assert (machine / "devices" / "power.yaml").read_text() == power  # devices are not touched
     assert (machine / "import.yaml").read_text() == RECIPE.format(designs="../designs")  # nor the recipe
+
+
+def contents(folder):
+    return {p.relative_to(folder).as_posix(): p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+
+
+def test_a_first_import_that_fails_leaves_no_machine_and_can_be_run_again(machine, monkeypatch):
+    """Its beams and ramps come last: a folder left without them was taken for a whole one."""
+    from eicvibe.importers import machine as importing
+    from eicvibe.store import is_machine
+
+    before = contents(machine)
+    assembled = assemble(machine)
+
+    def broken(*_):
+        raise ValueError("the ramp's workbook has no such sheet")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(importing, "ramps", broken)
+        with pytest.raises(ValueError, match="no such sheet"):
+            write_new_machine(machine, assembled)
+    assert contents(machine) == before and not is_machine(machine)
+    written = write_new_machine(machine, assembled)
+    assert all(p.is_file() and p.is_relative_to(machine) for p in written) and check_machine(machine) == []
+    assert (machine / "measurements").is_dir()  # reserved, though empty
+
+
+def test_an_import_that_would_leave_a_supply_without_its_magnet_is_refused(machine, capsys):
+    """The design drops a quadrupole the power file has a supply for: nothing is written until the
+    device files are made for it, where the folder was left half replaced and did not load."""
+    from eicvibe.store.cli import main
+
+    write_new_machine(machine, assemble(machine))
+    design = machine.parent / "designs" / "madx" / "inj.madx"
+    text = design.read_text()
+    design.write_text(text.replace("  Q1, AT=1.15; Q2, AT=2.15;", "  Q1, AT=1.15;"))
+    before = contents(machine)
+    assert main(["import", str(machine), "--write"]) == 1
+    said = capsys.readouterr().err
+    assert "nothing was written" in said and "devices/power.yaml: " in said and "'inj/q2'" in said
+    assert contents(machine) == before and check_machine(machine) == []
+    power = machine / "devices" / "power.yaml"
+    lines = power.read_text().splitlines(keepends=True)
+    kept = [line for line in lines if not line.strip().startswith("inj/q2:")]
+    assert len(kept) == len(lines) - 1
+    power.write_text("".join(kept))
+    assert main(["import", str(machine), "--write"]) == 0  # its supply taken out first
+    assert not any(p.name == "q2" for p in load_machine(machine).lattice.layout("inj").placements)
+
+
+def test_new_monitors_become_bpms_unless_the_recipe_tags_them_as_other_instruments(machine):
+    write_new_machine(machine, assemble(machine), recipe_of(machine))
+    designs = machine.parent / "designs" / "madx"
+    ext = (designs / "ext.madx").read_text()
+    ext = ext.replace("MON: MONITOR;", "MON: MONITOR;\nMON2: MONITOR;\nCOL: MONITOR, L=0.2;")
+    ext = ext.replace("MON, AT=3.0;", "MON, AT=3.0; MON2, AT=3.5; COL, AT=4.2;")
+    (designs / "ext.madx").write_text(ext)
+    recipe = (machine / "import.yaml").read_text()
+    tagged = recipe.replace("elements:\n", "elements:\n  ext.col: {tags: [COLLIMATOR]}\n")
+    (machine / "import.yaml").write_text(tagged)
+    update_machine(machine, assemble(machine), write=True, devices=True)
+    bpms = (machine / "devices" / "diagnostics.yaml").read_text()
+    assert "ext/mon2" in bpms and "ext/col" not in bpms
+    assert check_machine(machine) == []
 
 
 def test_the_device_files_start_as_the_recipe_says(machine):

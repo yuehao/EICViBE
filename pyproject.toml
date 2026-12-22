@@ -1,7 +1,7 @@
 [project]
 name = "eicvibe"
 version = "0.1.0"
-description = "Add your description here"
+description = "EIC virtual accelerator"
 readme = "README.md"
 authors = [
     { name = "Yue Hao", email = "haoyue@msu.edu" }

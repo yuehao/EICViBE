@@ -22,6 +22,7 @@
     ev.OrbitView(m, "rcs", runs=[run])                # its BPM orbits, live, under the lattice strip
     ev.show(m, "rcs", runs=[run])                     # floor plan, optics and orbits, linked
     run.ramp(); run.stop()
+    done = ev.run_task(m, "bar-fill")                 # a commissioning task, tasks/bar-fill.yaml (ADR 0021)
 
     va = ev.Client()                                  # the virtual accelerator's settings (ADR 0008)
     ev.viewer(branch="rcs")                           # the running viewer, in the notebook
@@ -371,6 +372,18 @@ def _values(found: Machine | None, mode: str | None, values: Values | None) -> d
 
 register()
 
+
+def run_task(machine: Any, name: str, runs: str | Path = "runs", **options: Any):
+    """Run a machine folder's commissioning task ``tasks/<name>.yaml`` to its end (ADR 0021): its run's
+    folder (the BPM history), its exported captures and the beams it hands on. ``machine``: a folder, or
+    what :func:`machine` returned."""
+    from eicvibe.virtual.tasks import run_task as run
+
+    loaded = machine if hasattr(machine, "folder") else None
+    folder = Path(loaded.folder if loaded is not None else machine)
+    return run(folder, name, runs, machine=loaded, **options)
+
+
 __all__ = [
     "Beam",
     "BpmHistory",
@@ -433,6 +446,7 @@ __all__ = [
     "session",
     "show",
     "spectrum",
+    "run_task",
     "start_ring",
     "table",
     "tune",

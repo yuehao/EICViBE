@@ -15,7 +15,7 @@ names), which do not change when EIC names do.
 import re
 from collections.abc import Mapping, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, NamedTuple
 
 from pydantic import ValidationError
 
@@ -36,7 +36,18 @@ from eicvibe.domain.machine import (
     TuneMonitor,
 )
 
-from .yamlio import FileError, block, comment, flow, mapping, read_table, read_yaml, write_table, write_yaml
+from .yamlio import (
+    FileError,
+    block,
+    comment,
+    flow,
+    mapping,
+    read_table,
+    read_yaml,
+    write_file,
+    write_table,
+    write_yaml,
+)
 
 NAMING_FILE = "naming.yaml"
 POWER_FILE = "devices/power.yaml"
@@ -70,6 +81,10 @@ field_unit is T, T/m, ... per length, or T m, T, ... with integrated: true."""
 
 _DIAGNOSTICS_HEADER = """Beam instruments. A BPM reads x and y (:rdx, :rdy) in mm, unless an entry
 {at: branch/occurrence, unit: ..., scale: ...} says otherwise (scale: channel units per m).
+What a BPM offers (ADR 0022) are its acquisitions: each reading the mean of `turns` turns (1: turn
+by turn, or a single pass's shot), its buffer keeping the latest `buffer` readings, with `resolution`
+noise (mm rms at full intensity). bpm_types names kinds of electronics and their acquisitions; a BPM
+has its entry's `type` (else `default`'s), or its own `acquisitions`.
 A tune monitor reads the tunes of a ring (branch)."""
 
 _RF_HEADER = """RF stations: the ranges of their voltage (MV) and phase (deg) settings."""
@@ -257,13 +272,25 @@ def _transfer_spec(transfer, name: str, folder: Path, written: list[Path], name_
 def _write_diagnostics(description: MachineDescription, refs: References, path: Path) -> Path:
     bpms = []
     for bpm in description.bpms:
-        if bpm.unit == "mm" and bpm.scale == 1e3:
-            bpms.append(refs.ref[bpm.occurrence])
-        else:
-            bpms.append(flow({"at": refs.ref[bpm.occurrence], "unit": bpm.unit, "scale": bpm.scale}))
-    data = mapping([("bpms", block(bpms))])
+        entry = {"at": refs.ref[bpm.occurrence]}
+        entry |= {"unit": bpm.unit, "scale": bpm.scale} if (bpm.unit, bpm.scale) != ("mm", 1e3) else {}
+        entry |= {"type": bpm.type} if bpm.type else {}
+        if bpm.acquisitions:
+            entry["acquisitions"] = [_acquisition(a) for a in bpm.acquisitions]
+        bpms.append(entry["at"] if len(entry) == 1 else flow(entry))
+    data = mapping()
+    if description.bpm_types:
+        data["bpm_types"] = mapping(
+            (name, block([_acquisition(a) for a in acquisitions]))
+            for name, acquisitions in description.bpm_types.items()
+        )
+    data["bpms"] = block(bpms)
     data["tune_monitors"] = flow([refs.branch_name[t.branch] for t in description.tune_monitors])
     return write_yaml(path, data, _DIAGNOSTICS_HEADER)
+
+
+def _acquisition(acquisition) -> Any:
+    return flow(acquisition.model_dump(exclude_defaults=True) | {"name": acquisition.name})
 
 
 def rename_references(folder: Path, renames: Mapping[str, str]) -> list[Path]:
@@ -274,17 +301,54 @@ def rename_references(folder: Path, renames: Mapping[str, str]) -> list[Path]:
     a renamed magnet takes the new name as its key, and with it a new id; its
     EIC name and channels stay. Returns the files changed.
     """
+    if not renames:
+        return []
+    # Whole names (which may have - and .), all in one pass: a name one magnet gives up, another may take.
+    names = "|".join(re.escape(old) for old in sorted(renames, key=len, reverse=True))
+    references = re.compile(rf"(?<![\w./-])(?:{names})(?![\w.-])")
     changed = []
     for path in [folder / NAMING_FILE, *sorted((folder / "devices").glob("*.yaml"))]:
         if not path.is_file():
             continue
-        text = original = path.read_text()
-        for old, new in renames.items():
-            text = re.sub(rf"(?<![\w./-]){re.escape(old)}(?![\w.])", new, text)
+        original = path.read_text(encoding="utf-8")
+        text = references.sub(lambda found: renames[found[0]], original)
         if text != original:
-            path.write_text(text)
-            changed.append(path)
+            changed.append(write_file(path, text))
     return changed
+
+
+class PowerEntry(NamedTuple):
+    """What the power file gives a circuit: the transfer function its magnets share, and its limits."""
+
+    transfer: str | None
+    """Its name under ``transfer:``; None for one written in the entry, or none shared."""
+    source: str | None
+    """``placeholder``, ``design`` or ``measured``; ``service`` for one a service computes."""
+    limits: tuple[float, float]
+
+
+def power_entries(folder: Path) -> tuple[dict[tuple[str, str | None], PowerEntry], dict[str, str]]:
+    """A power file's circuits, by supply key and plane (None for a supply of one circuit), and the
+    source of each transfer function it names."""
+    path = Path(folder) / POWER_FILE
+    data = _plain(read_yaml(path)) or {}
+
+    def source(spec: Mapping) -> str:
+        return "service" if spec.get("kind") == "service" else str(spec.get("source", "placeholder"))
+
+    library = {str(name): source(spec) for name, spec in (data.get("transfer") or {}).items()}
+    entries = {}
+    for key, supply in (data.get("supplies") or {}).items():
+        circuits = supply["circuits"].items() if "circuits" in supply else [(None, supply)]
+        for plane, entry in circuits:
+            shared = entry.get("transfer")
+            named = isinstance(shared, str)
+            entries[str(key), None if plane is None else str(plane)] = PowerEntry(
+                shared if named else None,
+                library.get(shared) if named else source(shared) if shared else None,
+                tuple(float(v) for v in entry["limits"]),
+            )
+    return entries, library
 
 
 def set_supplies(
@@ -335,7 +399,7 @@ def add_bpms(folder: Path, bpms: Sequence[str], branches: Sequence[str]) -> Path
     as it is. Returns the file, or None when there was nothing to add.
     """
     path = folder / DIAGNOSTICS_FILE
-    lines = path.read_text().splitlines(keepends=True)
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
     try:
         start = next(i for i, line in enumerate(lines) if re.match(r"bpms:\s*$", line))
     except StopIteration:
@@ -347,11 +411,11 @@ def add_bpms(folder: Path, bpms: Sequence[str], branches: Sequence[str]) -> Path
         end += 1
     entries = lines[start + 1 : end]
     indent = re.match(r"(\s+)- ", entries[0]).group(1) if entries else "  "
-    listed = {m.group(1) for line in entries if (m := re.search(r"([\w.]+/[\w.]+)", line))}
+    listed = {m.group(1) for line in entries if (m := re.search(r"([\w.-]+/[\w.-]+)", line))}
     order = {branch: i for i, branch in enumerate(branches)}
 
     def branch_of(line: str) -> int:
-        m = re.search(r"([\w.]+)/", line)
+        m = re.search(r"([\w.-]+)/", line)
         return order.get(m.group(1), len(order)) if m else len(order)
 
     added = 0
@@ -365,8 +429,7 @@ def add_bpms(folder: Path, bpms: Sequence[str], branches: Sequence[str]) -> Path
         added += 1
     if not added:
         return None
-    path.write_text("".join([*lines[: start + 1], *entries, *lines[end:]]))
-    return path
+    return write_file(path, "".join([*lines[: start + 1], *entries, *lines[end:]]))
 
 
 def _write_rf(stations, refs: References, path: Path) -> Path:
@@ -393,11 +456,17 @@ def read_devices(folder: Path, lattice: Lattice) -> MachineDescription:
     folder, refs = Path(folder), References(lattice)
     naming = _read_naming(folder / NAMING_FILE, lattice, refs)
     supplies = _read_power(folder, refs)
-    bpms, tunes = _read_diagnostics(folder / DIAGNOSTICS_FILE, refs)
+    bpms, tunes, types = _read_diagnostics(folder / DIAGNOSTICS_FILE, refs)
     rf = _read_rf(folder / RF_FILE, refs)
     try:
         return MachineDescription(
-            lattice=lattice.name, naming=naming, supplies=supplies, bpms=bpms, rf=rf, tune_monitors=tunes
+            lattice=lattice.name,
+            naming=naming,
+            supplies=supplies,
+            bpms=bpms,
+            bpm_types=types,
+            rf=rf,
+            tune_monitors=tunes,
         )
     except ValidationError as error:
         raise FileError(folder, f"the device files do not describe valid devices:\n{error}") from None
@@ -528,10 +597,11 @@ def _transfer(spec: dict, where: str, path: Path, folder: Path, resolve):
     raise FileError(path, f"transfer {where}: kind is polynomial, table or service, not {kind!r}")
 
 
-def _read_diagnostics(path: Path, refs: References) -> tuple[tuple[Bpm, ...], tuple[TuneMonitor, ...]]:
+def _read_diagnostics(path: Path, refs: References) -> tuple[tuple[Bpm, ...], tuple[TuneMonitor, ...], dict]:
     if not path.exists():
-        return (), ()
+        return (), (), {}
     data = _mapping(read_yaml(path) or {}, path)
+    types = {str(k): tuple(_plain(v) or ()) for k, v in _mapping(data.get("bpm_types") or {}, path).items()}
     bpms = []
     for number, item in enumerate(data.get("bpms") or [], start=1):
         own = dict(_plain(item)) if isinstance(item, Mapping) else {"at": item}
@@ -540,7 +610,7 @@ def _read_diagnostics(path: Path, refs: References) -> tuple[tuple[Bpm, ...], tu
     tunes = [
         TuneMonitor(branch=refs.branch(b, path, "tune_monitors")) for b in data.get("tune_monitors") or []
     ]
-    return tuple(bpms), tuple(tunes)
+    return tuple(bpms), tuple(tunes), types
 
 
 def _read_rf(path: Path, refs: References) -> tuple[RfStation, ...]:

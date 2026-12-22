@@ -42,6 +42,7 @@ from pydantic import Field
 
 from ._base import DomainModel
 from .model import ForkDirection, ForkSide, Lattice, PlacedElement
+from .reference import branch_reference
 
 
 class Segment(DomainModel):
@@ -209,15 +210,15 @@ def route_length(lattice: Lattice, route: Route) -> float:
 
 
 def route_problems(lattice: Lattice, route: Route) -> list[str]:
-    """What keeps a route from being one pass at one energy: reference momenta that change at a join,
-    other than where it leaves a ring it is accelerated in."""
+    """What keeps a route from being one pass: a design reference momentum that changes at a join, other
+    than where it leaves a ring it is accelerated in. Along a line the reference follows its cavities
+    (ADR 0023): a join compares the momentum where the route leaves a branch with the next branch's where
+    it enters it."""
     problems = []
     for before, after in zip(route.segments, route.segments[1:], strict=False):
         if before.branch == after.branch or before.branch in route.accelerated:
             continue
-        a, b = (lattice.initial_conditions(s.branch) for s in (before, after))
-        pa = a.reference.pc_ref if a and a.reference else None
-        pb = b.reference.pc_ref if b and b.reference else None
+        pa, pb = _join_momentum(lattice, before, out=True), _join_momentum(lattice, after, out=False)
         if pa and pb and not math.isclose(pa, pb, rel_tol=1e-6):
             names = [lattice.branch(s.branch).name for s in (before, after)]
             problems.append(
@@ -225,3 +226,12 @@ def route_problems(lattice: Lattice, route: Route) -> list[str]:
                 f"({pb / 1e9:.4g} GeV/c): an acceleration, not one pass"
             )
     return problems
+
+
+def _join_momentum(lattice: Lattice, segment: Segment, out: bool) -> float | None:
+    """The design reference momentum (eV) where a segment ends (``out``) or starts; None without one."""
+    try:
+        along = branch_reference(lattice, segment.branch)
+    except ValueError:
+        return None
+    return along.pc_out(segment.end) if out else along.pc_in(segment.start)

@@ -26,8 +26,9 @@ divided by the reference rigidity B rho of the branch, times the magnet's
 wiring polarity, per length or integrated as the parameter is (``Kn1``,
 ``Kn1L``); or, where the lattice gives the magnet by its field (``Bn1``,
 ``Bsol``: an injector line, ADR 0012), the field itself times the polarity.
-A setting of a bend's ``Kn0`` gives its field explicitly: whoever applies it
-also sets ``BendP.Kn0_from_g_ref`` false, so that 0 A means no field.
+A setting of a bend's ``Kn0`` gives its field explicitly: the engines, which
+apply it (:func:`eicvibe.engines.model.effective`), then take
+``BendP.Kn0_from_g_ref`` as false, so that 0 A means no field.
 """
 
 from collections.abc import Iterable, Mapping
@@ -36,7 +37,7 @@ from typing import Annotated, Literal, Protocol, Self
 
 from pydantic import Field, model_validator
 
-from ..lattice import SPECIES, ElementKind, Lattice, PlacedElement, parameter_info
+from ..lattice import SPECIES, ElementKind, Lattice, PlacedElement, branch_reference, parameter_info
 from ..lattice._base import DomainModel, Id, Label, Real
 from ..lattice.conventions import rigidity_from_P
 
@@ -212,8 +213,19 @@ def transfer_current(
     return _bisect(transfer.field, field, *limits)
 
 
+def rigidity_at(lattice: Lattice, occurrence: str) -> float:
+    """Reference rigidity B rho at an occurrence, T m: its branch's design reference there, which a line's
+    cavities change (ADR 0023)."""
+    placed = lattice.placement(occurrence)
+    try:
+        along = branch_reference(lattice, placed.branch_id)
+    except ValueError:
+        return rigidity(lattice, placed.branch_id)  # its own message for a branch without a reference
+    return rigidity_from_P(along.pc_in(occurrence), charge=along.species.charge)
+
+
 def rigidity(lattice: Lattice, branch: str) -> float:
-    """Reference rigidity B rho of a branch, T m, from its BeginningEle."""
+    """Reference rigidity B rho of a branch, T m, from its BeginningEle: where it starts."""
     conditions = lattice.initial_conditions(branch)
     reference = conditions.reference if conditions else None
     if reference is None or reference.pc_ref is None or reference.species_ref not in SPECIES:
@@ -373,7 +385,7 @@ def is_field(parameter: str) -> bool:
 
 def _scale(lattice: Lattice, placed: PlacedElement, parameter: str) -> float:
     """A magnet's field per unit of its parameter: the rigidity for a normalized strength, 1 for a field."""
-    return 1.0 if is_field(parameter) else rigidity(lattice, placed.branch_id)
+    return 1.0 if is_field(parameter) else rigidity_at(lattice, placed.id)
 
 
 def _convert(field: float, integrated: bool, wanted: bool, placed: PlacedElement) -> float:

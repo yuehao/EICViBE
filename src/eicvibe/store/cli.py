@@ -5,7 +5,8 @@ eicvibe build FOLDER      check, then write build/
 eicvibe import FOLDER     import the design files by the folder's import.yaml (ADR 0020): the first
                           time, write the folder; then show how they differ from the lattice files,
                           and with --write replace those. --match matches the lattice files in place,
-                          --ramps writes the rings' ramps, --magnets the supplies' transfer functions
+                          --ramps writes the rings' ramps, --magnets the supplies' transfer functions.
+                          Each writes all of its files or, where it fails, none
 eicvibe pulses FOLDER     list the rings' pulse programs; --solve finds their kicks to their aims
 """
 
@@ -14,8 +15,11 @@ import sys
 from collections import Counter
 from pathlib import Path
 
+from .edits import edited
 from .machine import build_machine, check_machine, load_machine, update_names
 from .yamlio import FileError
+
+_NOT_MATCHED = "the match did not reach its targets (NOT MATCHED above)"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -51,7 +55,12 @@ def main(argv: list[str] | None = None) -> int:
         "--magnets",
         action="store_true",
         help="give the supplies the parameter databases' transfer functions and limits "
-        "(devices/power.yaml only)",
+        "(devices/power.yaml only); measured transfer functions and limits people set are kept",
+    )
+    imports.add_argument(
+        "--limits",
+        action="store_true",
+        help="with --magnets: the databases' limits in place of those people set, too",
     )
     imports.add_argument(
         "--convert-bmad", action="store_true", help="first stage the recipe's Bmad designs as MAD-X again"
@@ -106,12 +115,23 @@ def _import(args) -> int:
     from eicvibe.importers import machine as importing
     from eicvibe.importers.matching import match_design, match_report
 
-    from .machine import ROUTES_FILE, is_machine, load_lattice, read_routes, read_routes_file, set_design
+    from .machine import (
+        ROUTES_FILE,
+        is_machine,
+        load_lattice,
+        read_routes,
+        read_routes_file,
+        set_design,
+        set_elements,
+    )
     from .ramps import write_ramp
     from .recipe import designs_folder
 
     folder = Path(args.folder)
     recipe = importing.recipe_of(folder)
+    if args.limits and not args.magnets:
+        print("error: --limits goes with --magnets", file=sys.stderr)
+        return 1
     if args.convert_bmad:
         from eicvibe.importers.bmad import bmad_tools
 
@@ -125,14 +145,16 @@ def _import(args) -> int:
         print(f"error: {folder} is not a machine folder yet: import its design files first", file=sys.stderr)
         return 1
     if args.ramps:
-        for ramp in importing.ramps(folder, recipe):
-            for path in write_ramp(folder, ramp):
-                print(f"wrote {path}")
+        found_ramps = importing.ramps(folder, recipe)
+        with edited(folder) as draft:
+            written = [path.relative_to(draft) for ramp in found_ramps for path in write_ramp(draft, ramp)]
+        for path in written:
+            print(f"wrote {folder / path}")
         return _report(folder)
     if args.magnets:
         from eicvibe.importers.magnets import apply_magnets, magnets_report
 
-        path, plan = apply_magnets(folder, recipe)
+        path, plan = apply_magnets(folder, recipe, limits=args.limits)
         print(f"wrote {path}")
         print("\n".join(magnets_report(plan)))
         return _report(folder)
@@ -144,22 +166,39 @@ def _import(args) -> int:
         routes = {r.name: r for r in read_routes(folder, lattice)}
         found = match_design(lattice, recipe.match, routes, engine=args.engine)
         print("\n".join(match_report(found, lattice)))
-        changes = set_design(folder, found.values, lattice)
+        if not found.success:
+            print(f"error: {_NOT_MATCHED}: nothing written", file=sys.stderr)
+            return 1
+        if found.changed:  # a step changed the lattice: its changes, the floor they move and the strengths
+            matched = importing.on_floor(with_design(found.lattice, found.values), recipe)
+            changes = set_elements(folder, matched, lattice)
+        else:
+            changes = set_design(folder, found.values, lattice)
         print(
-            f"set {len(changes)} strengths in the lattice files"
+            f"set {len(changes)} values in the lattice files"
             if changes
             else "already matched: nothing written"
         )
-        return 0 if found.success else 1
+        return 0
 
+    reached = True
     assembled = importing.assemble(folder, recipe)
     if recipe.match is not None and not args.no_match:
         routes = {r.name: r for r in read_routes_file(folder / ROUTES_FILE, assembled.lattice)}
         found = match_design(assembled.lattice, recipe.match, routes, engine=args.engine)
         print("matched the design (--no-match imports it as it is):")
         print("\n".join(match_report(found, assembled.lattice)))
+        reached = found.success
+        if not reached and (args.write or not is_machine(folder)):
+            print(
+                f"error: {_NOT_MATCHED}: nothing written (--no-match imports the design files' strengths "
+                "as they are)",
+                file=sys.stderr,
+            )
+            return 1
+        matched = with_design(found.lattice, found.values)
         assembled = importing.Assembled(
-            with_design(assembled.lattice, found.values),
+            importing.on_floor(matched, recipe) if found.changed else matched,
             assembled.notes,
             assembled.sources,
             assembled.madx_version,
@@ -188,7 +227,9 @@ def _import(args) -> int:
                 if args.write
                 else "nothing written; --write replaces the lattice files, --devices also the device files"
             )
-    return _report(folder)
+        if not reached:
+            print(f"{_NOT_MATCHED}: --write would refuse these strengths")
+    return _report(folder) if reached else 1
 
 
 def _pulses(args) -> int:

@@ -13,7 +13,7 @@ from eicvibe.store.cli import main
 from tests.domain.machine.test_ramps import ring
 
 FOLDER = Path(os.environ.get("EICVIBE_EIN_FOLDER", "/Users/haoyue/Research/EIC/virtual_accelerator/EIN"))
-DATABASE = "einlattices/03_RCS Parameter Database.xlsx"
+DATABASE = "parameter_databases/03_RCS Parameter Database.xlsx"
 SHEETS = {"energy_sheet": "9GeV Lat", "rf_sheet": "RF Ramp 9GeV Lat"}  # the 40-cell ring's (EIN import.yaml)
 pytestmark = pytest.mark.skipif(not (FOLDER / DATABASE).is_file(), reason="no RCS parameter database")
 

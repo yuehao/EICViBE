@@ -5,6 +5,7 @@ layout and ADR 0005 for the reasons.
 """
 
 from .beams import DeliveredBeam, read_beams, write_beam
+from .edits import edited
 from .lattice_files import name_ids
 from .machine import (
     Machine,
@@ -35,6 +36,7 @@ __all__ = [
     "Setting",
     "build_machine",
     "check_machine",
+    "edited",
     "eic_names",
     "is_machine",
     "load_lattice",

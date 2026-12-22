@@ -5,8 +5,8 @@ import math
 import numpy as np
 import pytest
 
-from eicvibe.domain.lattice import LatticeBuilder, SequentialIds
-from eicvibe.domain.machine import EnergyRamp, RampProfile, RfProgram, ramp_period, ramp_problems
+from eicvibe.domain.lattice import SPECIES, LatticeBuilder, SequentialIds
+from eicvibe.domain.machine import EnergyRamp, RampProfile, RfProgram, ramp_problems, ramp_timing
 
 MASS = 510998.95069
 #: The RCS parameter database's 9 GeV ramp ("9GeV Lat"), and its turn: 1506.934 m at the speed of light.
@@ -54,9 +54,9 @@ def test_the_rf_program_interpolates_and_holds_its_ends():
         RfProgram(time=(0.0, 1.0, 2.0), voltage=(1.0, 1.0, 1.0), phase=(0.0, 0.0))
 
 
-def ring(pc: float = math.sqrt(0.75e9**2 - MASS**2), cavity: bool = True):
+def ring(pc: float = math.sqrt(0.75e9**2 - MASS**2), cavity: bool = True, species: str = "electron"):
     b = LatticeBuilder("r", ids=SequentialIds())
-    b.define("BEG", "BeginningEle", ReferenceP={"species_ref": "electron", "pc_ref": pc})
+    b.define("BEG", "BeginningEle", ReferenceP={"species_ref": species, "pc_ref": pc})
     b.define("D", "Drift", length=1506.934)
     b.define("CAV", "RFCavity", RFP={"harmon": 2971, "voltage": 1e6})
     b.add_branch("rcs", "periodic", ["BEG", "D", *(["CAV"] if cavity else [])])
@@ -82,9 +82,13 @@ def test_a_ramp_is_checked_against_its_ring():
     lattice = ring()
     good = profile()
     assert ramp_problems(good, lattice) == []
-    assert ramp_period(good, lattice) == pytest.approx(PERIOD)
-    assert good.extraction_turn(PERIOD) == math.ceil(RCS.turns(PERIOD)) + round(0.01 / PERIOD)
-    at = good.at(0, PERIOD, MASS)
+    # Electrons: their turns are the sheet's turns at the speed of light, to 2e-7.
+    timing = ramp_timing(good, lattice)
+    assert timing.unit == pytest.approx(PERIOD)
+    assert timing.flattop_turn == math.ceil(RCS.turns(PERIOD))
+    assert timing.extraction_turn == timing.flattop_turn + round(0.01 / PERIOD)
+    assert timing.times[timing.flattop_turn] == pytest.approx(timing.flattop_turn * PERIOD, rel=1e-6)
+    at = timing.at(0)
     assert at["pc"] == pytest.approx(math.sqrt(0.75e9**2 - MASS**2)) and at["voltage"] == 1e6
     assert "no branch elsewhere" in ramp_problems(profile(branch="elsewhere"), lattice)[0]
     assert "line is not a ring" in ramp_problems(profile(branch="line"), lattice)[0]
@@ -94,3 +98,40 @@ def test_a_ramp_is_checked_against_its_ring():
     assert "before the energy program reaches extraction" in ramp_problems(profile(rf=short), lattice)[0]
     other = good.rf.model_dump() | {"energy": tuple(1.01 * e for e in good.rf.energy)}
     assert "was computed for" in ramp_problems(profile(rf=RfProgram(**other)), lattice)[0]
+
+
+def test_a_beam_below_the_speed_of_light_turns_slower_early_in_its_ramp():
+    """Protons from 1.2 to 10 GeV (beta 0.62 to 0.996): each turn lasts the revolution period at the energy
+    it starts with, so the ramp has fewer turns than the waveform's unit of time counts (L / c), the
+    first ones 1.6 times as long, and each turn's programs are the waveform's at the time it starts."""
+    mass = SPECIES["proton"].mass
+    energy = EnergyRamp(injection=1.2e9, extraction=10e9, linear_end=9.8e9, rate=86.25e9, smooth_turns=4000)
+    times = np.linspace(0.0, energy.turns(PERIOD) * PERIOD, 50)
+    rf = RfProgram(time=tuple(times), voltage=(1e6,) * 50, phase=tuple(np.linspace(0.1, 0.5, 50)))
+    proton = RampProfile(name="p", branch="rcs", energy=energy, rf=rf, flattop=0.01)
+    lattice = ring(pc=math.sqrt(1.2e9**2 - mass**2), species="proton")
+    assert ramp_problems(proton, lattice) == []
+    timing = ramp_timing(proton, lattice)
+
+    def period(e: float) -> float:
+        return 1506.934 / (299_792_458.0 * math.sqrt(1.0 - (mass / e) ** 2))
+
+    assert timing.times[1] == pytest.approx(period(1.2e9)) and timing.times[1] / PERIOD == pytest.approx(
+        1.6041, abs=1e-4
+    )
+    steps = np.diff(timing.times[: timing.flattop_turn + 1])
+    assert (np.diff(steps) <= 1e-15).all()  # shorter and shorter as it speeds up
+    end = energy.turns(PERIOD) * PERIOD
+    assert timing.times[timing.flattop_turn - 1] < end <= timing.flattop_time
+    # Fewer turns than the waveform's units: the integral of dt / T(E(t)), to a turn.
+    t = np.linspace(0.0, end, 200_001)
+    turns = np.trapezoid([1.0 / period(energy.energy(x / PERIOD, PERIOD)) for x in t], t)
+    assert (
+        abs(timing.flattop_turn - turns) < 1.0 and timing.flattop_turn < math.ceil(energy.turns(PERIOD)) - 100
+    )
+    assert timing.extraction_turn == timing.flattop_turn + round(0.01 / period(10e9))
+    middle = timing.at(5000)
+    assert middle["time"] == timing.times[5000]
+    assert middle["energy"] == pytest.approx(energy.energy(timing.times[5000] / PERIOD, PERIOD))
+    assert middle["voltage"] == 1e6 and middle["phase"] == pytest.approx(rf.at(timing.times[5000])[1])
+    assert middle["period"] == pytest.approx(period(middle["energy"]))

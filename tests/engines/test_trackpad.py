@@ -207,11 +207,8 @@ def test_every_ein_branch_agrees_with_xsuite(ein):
     # The preinjector's branches are an injector code's (ADR 0012).
     assert set(ours) == set(theirs) == {b.id for b in ein.branches if b.name not in PREINJECTOR}
     for branch in ours:
-        # The RTE runs up to 12 cm off axis: the RCS's extraction kickers are off, so the beam meets the
-        # extraction patch on the RCS's axis, not the RTE's; that far out the bend models part by 7e-3.
-        rel = 1e-2 if ein.branch(branch).name == "rte" else 1e-4
-        assert ours[branch].beta_x == pytest.approx(theirs[branch].beta_x, rel=rel)
-        assert ours[branch].beta_y == pytest.approx(theirs[branch].beta_y, rel=rel)
+        assert ours[branch].beta_x == pytest.approx(theirs[branch].beta_x, rel=1e-4)
+        assert ours[branch].beta_y == pytest.approx(theirs[branch].beta_y, rel=1e-4)
 
 
 @pytest.mark.parametrize("fidelity", [Fidelity.FAST, Fidelity.PRECISE])

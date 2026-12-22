@@ -70,11 +70,22 @@ def test_the_designers_currents_are_ours_where_the_designs_are_the_same():
     plan = magnet_plan(load_machine(MACHINE), read_recipe(MACHINE))
     checks = {c.magnet: c for c in plan.checks}
     # The same magnets at the same strengths: the sheets' rounded mu0 (and 1/0.3 for c) apart.
-    for magnet in ("ltr/ltr_qua01", "ltr/ltr_dip04", "rte/qfh1", "rte/qf_bates_1", "prj/prj-q6093"):
-        assert checks[magnet].difference < 1.2e-3, checks[magnet]
+    assert checks["rcs/b0_1"].difference < 1.2e-3, checks["rcs/b0_1"]
     assert checks["rcs/b0_1"].ours == pytest.approx(287.0, abs=0.2)  # 0.054 T at injection
-    assert checks["ltr/ltr_qua13"].difference > 0.5  # rematched without a BAR mode
+    # The database predates the RTE's 261218 release: its FODO's MIT Bates quadrupoles are the rows'
+    # QFRAMPH and QDRAMPH at K1 0.26 (its overlay o_fodo), not 0.2583; its 0.71 m quadrupoles and its
+    # matching triplets are not checked.
+    assert 6e-3 < checks["rte/qf_bates_1"].difference < 9e-3
+    assert not [c for c in checks if c.startswith(("rte/rte_qua", "rte/rte_bates"))]
+    transfers = {a.supply: a.transfer for a in plan.assignments}
+    assert transfers["rte/rte_qua01"] == "rte-quadrupole"
+    assert transfers["rte/rte_bates_qua03_1"] == "mit-bates-quadrupole"
+    # The databases predate the LTR without its dogleg: its quadrupoles are not checked, and its Penner
+    # bends bend less than the database's (0.152177 rad, the line before's 0.152710).
+    assert not [c for c in checks if c.startswith("ltr/ltr_qua")]
+    assert 2e-3 < checks["ltr/ltr_dip02"].difference < 4e-3
     assert {a.transfer for a in plan.assignments} >= {
+        "ltr-dipole",
         "mit-bates-quadrupole",
         "rte-quadrupole",
         "rcs-dipole",
@@ -82,6 +93,7 @@ def test_the_designers_currents_are_ours_where_the_designs_are_the_same():
         "rcs-sextupole",
         "rcs-corrector",
         "preinjector-quadrupole-2cm",
+        "preinjector-quadrupole-5cm",
         "preinjector-solenoid-8cm",
         "preinjector-gun-dipole",
     }
@@ -89,6 +101,11 @@ def test_the_designers_currents_are_ours_where_the_designs_are_the_same():
 
 def test_the_machine_folder_takes_them_in_its_power_file_only(tmp_path):
     folder = copy(tmp_path)
+    # The dipoles' string as the import first writes it, so that there is something to apply.
+    power = folder / "devices" / "power.yaml"
+    string = "rcs.b0: # 156 magnets in series\n    sets: Kn0\n    transfer: "
+    assert power.read_text().count(string + "rcs-dipole") == 1
+    power.write_text(power.read_text().replace(string + "rcs-dipole", string + "dipole-placeholder"))
     before = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
     path, plan = apply_magnets(folder)
     after = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
@@ -98,12 +115,75 @@ def test_the_machine_folder_takes_them_in_its_power_file_only(tmp_path):
     [dipoles] = supplies["rcs.b0"].circuits
     assert dipoles.limits == (0.0, 3450.0) and dipoles.magnets[0].transfer.source.value == "design"
     assert supplies["rcs/cor_1"].circuits[0].limits == (-25.3, 25.3)
-    # The July 2025 magnet table asks more of eight linac quadrupoles than their September 2024 supplies'
-    # 150 A: the check says so.
+    # rr18's first triplet quadrupole, as the July 2025 magnet table's (5 cm bore), needs more than its
+    # 150 A supply: the check says so.
     beyond = [p for p in check_machine(folder) if "beyond its supply's limits" in p]
-    assert len(beyond) == 8 and all("[0, 150]" in p for p in beyond)
-    assert any("prj-q6093 needs 227.6 A" in p for p in beyond)
-    assert len(plan.assignments) == 669
+    assert len(beyond) == 1 and "pre-q1166 needs 151.2 A" in beyond[0] and "[0, 150]" in beyond[0]
+    assert len(plan.assignments) == 634
+
+
+def test_what_people_measured_or_set_is_kept(tmp_path, capsys):
+    """A magnet's measured curve and a supply's rating, written into the power file by hand, outlive the
+    databases: kept and reported; ``--limits`` takes the databases' limits, never their calibration for a
+    measured one."""
+    from eicvibe.store.cli import main
+
+    folder = copy(tmp_path)
+    power = folder / "devices" / "power.yaml"
+    text = power.read_text()
+
+    def edit(old: str, new: str) -> None:
+        nonlocal text
+        assert text.count(old) == 1, old
+        text = text.replace(old, new)
+
+    [ltr] = [line for line in text.splitlines() if line.strip().startswith("ltr/ltr_dip02:")]
+    assert "transfer: ltr-dipole" in ltr
+    edit(ltr, ltr.replace("transfer: ltr-dipole", "transfer: dip02-measured"))
+    curve = "{kind: table, file: transfer/dip02.csv, field_unit: T, source: measured}"
+    edit("transfer:\n", f"transfer:\n  dip02-measured: {curve}\n")
+    # A type's own entry, measured in place: every magnet that shares it keeps it.
+    [bates] = [line for line in text.splitlines() if line.strip().startswith("mit-bates-quadrupole:")]
+    edit(bates, "  mit-bates-quadrupole: {kind: polynomial, coefficients: [0.001, 0.15], "
+         "field_unit: T/m, source: measured}")  # fmt: skip
+    corrector = "h: {sets: Kn0L, transfer: rcs-corrector, limits: [-25.3, 25.3], magnets: [rcs/cor_1]}"
+    edit(corrector, corrector.replace("25.3", "20.0"))  # its supply's rating
+    power.write_text(text)
+    (folder / "devices" / "transfer").mkdir(exist_ok=True)
+    (folder / "devices" / "transfer" / "dip02.csv").write_text("current [A],field [T]\n0,0.001\n300,0.5\n")
+
+    def supplies():
+        return {s.key: s.circuits[0] for s in load_machine(folder).description.supplies}
+
+    before = supplies()
+    code = main(["import", str(folder), "--magnets"])
+    said = capsys.readouterr().out
+    assert code == main(["check", str(folder)])
+    capsys.readouterr()
+    assert "dip02-measured is measured: 1 circuits keep it and their limits (ltr/ltr_dip02)" in said
+    assert "mit-bates-quadrupole is measured: 42 circuits keep it and their limits (ltr/ltr_qua01, " in said
+    assert "1 circuits keep the limits people set" in said
+    assert "  rcs/cor_1 h: [-20, 20] A; the databases give [-25.3, 25.3]" in said
+    assert supplies() == before
+    assert power.read_text().split() == text.split()  # comments and all, but how they are aligned
+    main(["import", str(folder), "--magnets", "--limits"])
+    after = supplies()
+    assert after["rcs/cor_1"].limits == (-25.3, 25.3)
+    assert {k for k in after if after[k] != before[k]} == {"rcs/cor_1"}  # the measured ones still kept
+
+
+def test_a_workbook_that_is_not_there_is_said(tmp_path):
+    from eicvibe.store import FileError
+
+    folder = copy(tmp_path)
+    recipe = folder / IMPORT_FILE
+    text = recipe.read_text()
+    assert text.count("03_RCS Parameter Database.xlsx") >= 1
+    recipe.write_text(text.replace("03_RCS Parameter Database.xlsx", "03_RCS Database.xlsx"))
+    before = (folder / "devices" / "power.yaml").read_bytes()
+    with pytest.raises(FileError, match="03_RCS Database.xlsx: no such workbook; import.yaml gives it as"):
+        apply_magnets(folder)
+    assert (folder / "devices" / "power.yaml").read_bytes() == before
 
 
 def test_a_design_beyond_its_supply_is_marked_where_people_see_it(tmp_path):
@@ -115,15 +195,15 @@ def test_a_design_beyond_its_supply_is_marked_where_people_see_it(tmp_path):
     machine = load_machine(folder)
     settings = MachineSettings(machine.lattice, machine.registry, {}).settings
     beyond = sorted(s.name for s in settings.values() if s.beyond)
-    assert len(beyond) == 8 and "prj-q6093-ps:sp" in beyond
+    assert beyond == ["pre-q1166-ps:sp"]
     sources = {s.source for s in settings.values()}
     assert sources == {"design", "placeholder", None}  # None: RF and other parameter channels
-    quad = machine.lattice.placement("prj-q6093", branch="prj").id
+    quad = machine.lattice.placement("pre-q1166", branch="prj").id
     [power] = [
         p for d in RevisionViews(machine.lattice, machine.registry).occurrence(quad).devices for p in d.power
     ]
     assert (
         power.beyond
         and power.limits == [0.0, 150.0]
-        and power.design_current == pytest.approx(227.6, abs=0.1)
+        and power.design_current == pytest.approx(151.2, abs=0.1)
     )

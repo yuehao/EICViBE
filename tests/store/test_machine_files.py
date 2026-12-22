@@ -250,6 +250,34 @@ def test_bpms_are_added_after_their_branchs(folder):
     assert check_machine(folder) == []
 
 
+def test_references_are_renamed_whole_and_all_at_once(tmp_path):
+    """The preinjector's names have ``-`` in them: ``a/Q-1`` is no part of ``a/Q-1-B``. And where one
+    magnet takes the name another gives up, each reference moves once."""
+    (tmp_path / "devices").mkdir()
+    power = tmp_path / "devices" / "power.yaml"
+    power.write_text(
+        "a/Q-1: {magnets: [a/Q-1]}\na/Q-1-B: {magnets: [a/Q-1-B]}\naa/Q-1: {magnets: [aa/Q-1]}\n"
+        "a/Q-2: {magnets: [a/Q-2]}\n"
+    )
+    assert rename_references(tmp_path, {"a/Q-1": "a/Q-2", "a/Q-2": "a/Q-1"}) == [power]
+    assert power.read_text() == (
+        "a/Q-2: {magnets: [a/Q-2]}\na/Q-1-B: {magnets: [a/Q-1-B]}\naa/Q-1: {magnets: [aa/Q-1]}\n"
+        "a/Q-1: {magnets: [a/Q-1]}\n"
+    )
+    before = power.read_bytes()
+    assert rename_references(tmp_path, {}) == [] and power.read_bytes() == before
+
+
+def test_bpms_whose_names_have_dashes_are_listed_once_and_in_order(tmp_path):
+    (tmp_path / "devices").mkdir()
+    path = tmp_path / "devices" / "diagnostics.yaml"
+    path.write_text("bpms:\n  - pre-gun/bpm-1\n  - {at: pre-gun/bpm-2, unit: um}\n  - ring/BPM_1\n")
+    branches = ["pre-gun", "ring"]
+    assert add_bpms(tmp_path, ["pre-gun/bpm-1", "pre-gun/bpm-2"], branches) is None  # listed already
+    assert add_bpms(tmp_path, ["pre-gun/bpm-3"], branches) == path
+    assert path.read_text().splitlines()[-2:] == ["  - pre-gun/bpm-3", "  - ring/BPM_1"]
+
+
 def test_a_route_may_store_its_beam_in_a_ring(folder):
     from eicvibe.store.machine import ROUTES_FILE, write_routes
 

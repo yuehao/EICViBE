@@ -31,9 +31,8 @@ from matplotlib.figure import Figure
 from eicvibe.diagnostics import closed_orbit, spectrum, tune
 from eicvibe.diagnostics.bpm import OrbitSeries, TurnByTurn
 from eicvibe.domain.lattice import Lattice, PlacedElement, Route, has_fields, route_placements
-from eicvibe.domain.machine.ramps import RampProfile, ramp_period
+from eicvibe.domain.machine.ramps import RampProfile, ramp_timing
 from eicvibe.engines.contracts import OpticsResult, OrbitResult
-from eicvibe.engines.convert import reference
 from eicvibe.store import Machine
 
 
@@ -304,14 +303,12 @@ def plot_ramp(
     """A ring's ramp in time, as the admin page's Ramp tab charts it: energy, the RF voltage of all its
     cavities, and the synchronous phase from the zero crossing, from the ramp's start to extraction."""
     lattice = _source(machine)[0]
-    period = ramp_period(profile, lattice)
-    mass = reference("notebook", lattice, lattice.layout(profile.branch).id)["mass"]
-    extraction = profile.extraction_turn(period)
-    turns = np.linspace(0.0, extraction, samples)
-    rows = [profile.at(t, period, mass) for t in turns]
-    ms = turns * period * 1e3
+    timing = ramp_timing(profile, lattice)
+    times = np.linspace(0.0, timing.extraction_time, samples)
+    rows = [timing.at_time(float(t)) for t in times]
+    ms = times * 1e3
     fig, axes = _figure(figure, [1.8, 1.8, 1.8])
-    flattop = profile.ramp_turns(period) * period * 1e3
+    flattop = timing.flattop_time * 1e3
     panels = (
         ("energy (GeV)", [r["energy"] / 1e9 for r in rows]),
         ("RF voltage (MV)", [r["voltage"] / 1e6 for r in rows]),
@@ -330,7 +327,7 @@ def plot_ramp(
     e = profile.energy
     axes[0].set_title(
         f"Ramp {profile.name} of {profile.branch}: {e.injection / 1e9:.4g} → {e.extraction / 1e9:.4g} GeV, "
-        f"extraction at {ms[-1]:.4g} ms ({extraction:,} turns)",
+        f"extraction at {ms[-1]:.4g} ms ({timing.extraction_turn:,} turns)",
         loc="left",
         fontsize=10,
     )

@@ -33,7 +33,7 @@ import queue
 import threading
 import time
 import warnings
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures.process import BrokenProcessPool
 from datetime import UTC, datetime
 from pathlib import Path
@@ -49,7 +49,7 @@ from eicvibe.domain.lattice._base import DomainModel
 from eicvibe.domain.machine import MachineRegistry
 from eicvibe.domain.machine.power import design_value
 from eicvibe.domain.machine.pulses import RingPulses
-from eicvibe.domain.machine.ramps import RampProfile, ramp_cavities, ramp_period, ramp_problems
+from eicvibe.domain.machine.ramps import RampProfile, RampTiming, ramp_cavities, ramp_problems, ramp_timing
 from eicvibe.engines import engine as find_engine
 from eicvibe.engines.adapter import rereferenced
 from eicvibe.engines.contracts import Effect, Fidelity, OpticsRequest, Options, OrbitRequest, Support
@@ -60,7 +60,7 @@ from eicvibe.engines.worker import EngineWorker, RemoteSession
 from eicvibe.store.beams import DeliveredBeam
 
 from .errors import BpmModel, Fluctuations, MachineErrors, VirtualBpms
-from .history import BpmHistory, RunInfo
+from .history import Averaging, BpmHistory, RunInfo
 from .matching import Matching, ring_matching
 from .pulses import Firing, fire
 from .schedule import Program, Schedule
@@ -180,6 +180,9 @@ class RingRun:
         route: Route | None = None,
         delivered: DeliveredBeam | None = None,
         jitter: Jitter | None = None,
+        bpms: Sequence[str] | None = None,
+        bpm_resolution: Mapping[str, float] | None = None,
+        averages: Sequence[Averaging] = (),
     ) -> None:
         layout = lattice.layout(branch)
         if not layout.periodic:
@@ -200,8 +203,10 @@ class RingRun:
             name = lattice.branch(branch).name
             if pulses.branch != name:
                 raise ValueError(f"pulses {pulses.name} are {pulses.branch}'s, not {name}'s")
-            if route is None or route.name != pulses.route:
-                raise ValueError(f"{name}'s pulses need the route they name, {pulses.route}")
+            if route is None:
+                raise ValueError(
+                    f"{name}'s pulses need a route: the lines in and out ({pulses.route}, or a task's)"
+                )
             self._transfer = RingTransfer.of(lattice, route, layout.id)
             if pulses.injection is not None and self._transfer.landing is None:
                 raise ValueError(f"route {route.name} brings no beam into {name} to inject")
@@ -215,14 +220,13 @@ class RingRun:
         self.engine = engine or ("xsuite" if ramp is not None else default_engine())
         self.host = host
         """Where the engine runs (ADR 0015): None here, in a process of its own."""
-        if effects is None:  # the RF acts; a ring that ramps or stores bunches radiates, where its engine can
-            radiates = ramp is not None or pulses is not None
-            effects = frozenset({Effect.LONGITUDINAL}) | (
-                _radiation(self.engine) if radiates else frozenset()
-            )
+        if effects is None:
+            effects = default_effects(lattice, layout.id, self.engine)
         self.options = Options(fidelity=fidelity, effects=effects)
-        self._line_options = Options(fidelity=fidelity)
-        """The lines' tracking, once through: no radiation, as a route run's."""
+        self._line_options = Options(fidelity=fidelity, effects=frozenset({Effect.LONGITUDINAL}))
+        """The lines' tracking, once through: their RF acts (ADR 0023), no radiation, as a route run's."""
+        self._line_optics = Options(fidelity=fidelity)
+        """The optics where the lines start: transverse."""
         self._matching_options = Options(fidelity=fidelity, effects=effects - {Effect.QUANTUM_EXCITATION})
         """A bunch's matching: quantum excitation, being random, has no closed orbit."""
         self._cycle: dict[str, Any] | None = None
@@ -259,7 +263,10 @@ class RingRun:
         """The settings turn by turn: the changes ramping in, the ramp's program, the supplies' noise."""
         self._rate: float | None = None
         self._pending: list[dict[str, Any]] = []
+        chosen = bpms
         bpms = ring_bpms(lattice, branch, registry)
+        if chosen is not None:  # those asked for (a commissioning task's), in beam order
+            bpms = [b for b in bpms if b[0] in set(chosen)]
         if not bpms:
             raise ValueError(f"{lattice.branch(branch).name} has no BPMs to record")
         self.observe = tuple(b[0] for b in bpms)
@@ -267,10 +274,33 @@ class RingRun:
         self.bpm_s = [b[2] for b in bpms]
         particle = reference("virtual ring", lattice, self.branch)
         self.revolution_period = layout.length / (particle["beta0"] * C_LIGHT)
+        self._length = layout.length
         self._design = (particle["pc"], particle["mass"])
         self._pc = particle["pc"]
         """The reference momentum the bunch's coordinates are about: the design's, or a ramp's turn's."""
-        self._bpms = VirtualBpms(self.bpm, len(bpms), self.beam.particles, self.beam.charge)
+        self._clock = 0.0
+        """s of beam time at the start of the current turn: the turns' periods added up, each at its
+        energy (a ramp's turns shorten as a beam below the speed of light speeds up)."""
+        self._timing: RampTiming | None = None
+        self._planned: list[tuple[int, int, Callable[[], None]]] = []
+        """Commands that run at a turn exactly (:meth:`plan`): (turn, order, command)."""
+        self.extracted: list[tuple[int, np.ndarray]] = []
+        """Each extracted bunch: the turn it left on, and its particles where the line starts (before the
+        patch it starts with), of those that cleared the knife: a beam a run along the line starts with."""
+        # An injected bunch of a delivered beam is a sample of it: all of it where it has fewer particles.
+        sent = (
+            min(self.beam.particles, len(delivered.particles))
+            if delivered is not None
+            else self.beam.particles
+        )
+        self._bpms = VirtualBpms(self.bpm, len(bpms), sent, self.beam.charge)
+        if bpm_resolution:  # each BPM's electronics' own (ADR 0022)
+            self._bpms.resolution = np.array([bpm_resolution.get(b[0], self.bpm.resolution) for b in bpms])
+        self.averages = [
+            a if a.resolution is not None else a.model_copy(update={"resolution": self.bpm.orbit_resolution})
+            for a in averages
+        ]
+        """The averaged acquisitions it records (ADR 0022)."""
         self._bunches = np.random.default_rng(self.beam.seed)
         self._commands: queue.Queue[Callable[[], None]] = queue.Queue()
         self._stopping = threading.Event()
@@ -347,6 +377,7 @@ class RingRun:
             values={f"{o} {p}": v for (o, p), v in self.values.items()},
             ramp=self._ramp_summary(),
             pulses=self._pulses_summary(),
+            averages=self.averages,
         )
         self._writer = BpmHistory.create(self.directory, info)
         self._writer.slow_noise = self._bpms.orbit_noise
@@ -394,7 +425,7 @@ class RingRun:
         if self.pulses.injection is None:
             return {}
         path = self._transfer.injection_route
-        start, origin = self._worker.route_start(self.lattice, path, self._line_options, self.values)
+        start, origin = self._worker.route_start(self.lattice, path, self._line_optics, self.values)
         pool = None
         first = path.segments[0]
         if self.delivered is not None:
@@ -609,7 +640,25 @@ class RingRun:
         pace = self._rate if self._rate is None or not self.max_rate else min(self._rate, self.max_rate)
         turns = 64 if pace is None else int(pace * self.call_seconds)
         turns = min(self.chunk, max(16, turns))
+        if self._planned:  # a call ends where a planned command comes
+            turns = max(1, min(turns, self._planned[0][0] - first))
         return turns if self.turns is None else min(turns, self.turns - first)
+
+    def plan(self, turn: int, action: str, **detail: float) -> None:
+        """Run ``action`` (``inject``, ``extract``, ``ramp`` or ``kick`` with ``x`` and ``y``) before turn
+        ``turn`` exactly: the engine call before it ends there. A script's events (a commissioning task's)."""
+        commands = {
+            "inject": self.inject,
+            "extract": self.extract,
+            "ramp": self.ramp,
+            "kick": lambda: self.kick(x=detail.get("x", 0.0), y=detail.get("y", 0.0)),
+        }
+        if action not in commands:
+            raise ValueError(f"no action {action!r}; a run plans {', '.join(commands)}")
+        if turn < self._turn:
+            raise ValueError(f"turn {turn} has passed: the run is at {self._turn}")
+        self._planned.append((int(turn), len(self._planned), commands[action]))
+        self._planned.sort()
 
     def inject(self) -> None:
         """Inject a bunch (at injection: a ramping ring takes none). A ring with injection pulses (an
@@ -657,8 +706,9 @@ class RingRun:
         following it (their normalized strengths kept) and the RF its program, turn by turn; then the
         flattop, the bunch extracted, and the ring at injection again, with a fresh bunch.
 
-        Raises ValueError where the ring cannot ramp (no profile, one that does not fit it, or an engine
-        without the synchrotron radiation its RF program assumes) and RuntimeError while it is ramping.
+        Raises ValueError where the ring cannot ramp (no profile, one that does not fit it, or a run
+        without its RF) and RuntimeError while it is ramping. Whether the beam radiates is the run's
+        effects, as at any other time (:func:`default_effects`).
         """
         if reason := self._cannot_ramp():
             raise ValueError(reason)
@@ -668,8 +718,8 @@ class RingRun:
 
     @property
     def ramp_refusal(self) -> str | None:
-        """Why the ring cannot ramp now, or None: no profile, one that does not fit it, an engine without
-        the radiation its RF program assumes, or a ramp under way."""
+        """Why the ring cannot ramp now, or None: no profile, one that does not fit it, a run without its
+        RF, or a ramp under way."""
         if reason := self._cannot_ramp():
             return reason
         return "the ring is ramping" if self._cycle is not None else None
@@ -683,47 +733,46 @@ class RingRun:
             return "; ".join(problems)
         if Effect.LONGITUDINAL not in self.options.effects:
             return "a ramp needs the RF to act (effect longitudinal)"
-        if Effect.RADIATION_DAMPING not in self.options.effects:
-            end = f"{profile.rf.voltage[-1] / 1e6:.4g} MV at {math.degrees(profile.rf.phase[-1]):.0f} degrees"
-            return (
-                f"the RF program of {profile.name} makes up for synchrotron radiation (it ends at {end}), "
-                f"which this run of {self.engine} leaves out: run the ring with radiation damping"
-            )
         return None
+
+    def _ramp_timing(self) -> RampTiming:
+        """The ramp's turns on this ring (worked out once: a ramp of many turns takes a while)."""
+        if self._timing is None:
+            self._timing = ramp_timing(self.ramp_profile, self.lattice)
+        return self._timing
 
     def _ramp_summary(self) -> dict[str, Any] | None:
         profile = self.ramp_profile
         if profile is None:
             return None
-        period = ramp_period(profile, self.lattice)
+        timing = self._ramp_timing()
         return {
             "name": profile.name,
             "injection": profile.energy.injection,
             "extraction": profile.energy.extraction,
-            "flattop_turn": profile.ramp_turns(period),
-            "extraction_turn": profile.extraction_turn(period),
-            "period": period,
+            "flattop_turn": timing.flattop_turn,
+            "extraction_turn": timing.extraction_turn,
+            "flattop_time": timing.flattop_time,
+            "extraction_time": timing.extraction_time,
+            "period": timing.period(profile.energy.injection),
         }
 
     def _begin_ramp(self) -> None:
         if self._cycle is not None:
             return
         profile, start = self.ramp_profile, self._turn
-        period = ramp_period(profile, self.lattice)
-        above = (
-            self._compaction is not None and self._compaction > 1.0 / _gamma(self.lattice, self.branch) ** 2
-        )
+        timing = self._ramp_timing()
         cavities = [
             (p.id, p.element.RFP.zero_phase.value if p.element.RFP else "ACCELERATING")
             for p in ramp_cavities(profile, self.lattice)
         ]
         self._cycle = {
             "start": start,
-            "flattop": start + profile.ramp_turns(period),
-            "extraction": start + profile.extraction_turn(period),
-            "period": period,
-            "mass": reference("virtual ring", self.lattice, self.branch)["mass"],
-            "above": above,
+            "clock": self._clock,
+            "flattop": start + timing.flattop_turn,
+            "extraction": start + timing.extraction_turn,
+            "timing": timing,
+            "compaction": self._compaction,
             "cavities": cavities,
             "flat": False,
         }
@@ -745,13 +794,22 @@ class RingRun:
 
     def _ramp_values(self, turns: np.ndarray) -> tuple[np.ndarray, dict[tuple[str, str], np.ndarray]]:
         """The ramp's reference momentum and RF on ``turns``: the momenta, and the cavities' voltage and
-        phase settings, turn by turn."""
-        cycle, profile = self._cycle, self.ramp_profile
-        rows = [profile.at(n - cycle["start"], cycle["period"], cycle["mass"]) for n in turns]
-        at = {key: np.array([row[key] for row in rows]) for key in ("pc", "voltage", "phase")}
+        phase settings, turn by turn, each at the time its turn starts."""
+        cycle = self._cycle
+        timing: RampTiming = cycle["timing"]
+        rows = [timing.at(int(n) - cycle["start"]) for n in turns]
+        at = {key: np.array([row[key] for row in rows]) for key in ("pc", "voltage", "phase", "energy")}
         share = at["voltage"] / len(cycle["cavities"])
-        # The stable side of the zero crossing: pi - phi_s above transition, phi_s below (MAD-X's phase).
-        phase = math.pi - at["phase"] if cycle["above"] else at["phase"]
+        # The stable side of the zero crossing, turn by turn: pi - phi_s above transition (eta =
+        # alpha_c - 1 / gamma^2 > 0), phi_s below. A ring that crosses transition on its ramp jumps to the
+        # other side there, as a synchrotron's RF does (MAD-X's phase).
+        compaction = cycle["compaction"]
+        above = (
+            compaction > (timing.mass / at["energy"]) ** 2
+            if compaction is not None
+            else np.zeros(len(rows), dtype=bool)
+        )
+        phase = np.where(above, math.pi - at["phase"], at["phase"])
         values = {}
         for occurrence, zero in cycle["cavities"]:
             values[(occurrence, "RFP.voltage")] = share
@@ -783,6 +841,19 @@ class RingRun:
         )
         self._inject()
 
+    def _turn_times(self, first: int, turns: int) -> np.ndarray:
+        """Beam time (s from the run's start) at the start of turns ``first`` to ``first + turns``, the last
+        the chunk's end: a ramp's turns as its timing has them, others at the bunch's reference momentum's
+        revolution period."""
+        n = np.arange(first, first + turns + 1)
+        cycle = self._cycle
+        if cycle is not None:
+            timing: RampTiming = cycle["timing"]
+            return cycle["clock"] + np.array([timing.time(int(k) - cycle["start"]) for k in n])
+        mass = self._design[1]
+        period = self._length * math.hypot(self._pc, mass) / (self._pc * C_LIGHT)
+        return self._clock + (n - self._turn) * period
+
     @property
     def cycle(self) -> dict[str, Any] | None:
         """Where the ring is in its ramp: ``state`` (injection, ramping, flattop), ``energy`` (eV), and
@@ -793,11 +864,13 @@ class RingRun:
         if cycle is None:
             return {"ramp": profile.name, "state": "injection", "energy": profile.energy.injection}
         turn = self._turn - cycle["start"]
+        now = cycle["timing"].at(turn)
         return {
             "ramp": profile.name,
             "state": "flattop" if self._turn >= cycle["flattop"] else "ramping",
-            "energy": float(profile.energy.energy(turn, cycle["period"])),
+            "energy": float(now["energy"]),
             "turn": turn,
+            "time": float(now["time"]),
             "extraction": cycle["extraction"] - cycle["start"],
         }
 
@@ -870,6 +943,8 @@ class RingRun:
         state = "stopped"
         try:
             while not self._stopping.is_set():
+                while self._planned and self._planned[0][0] <= self._turn:  # they queue their commands
+                    self._planned.pop(0)[2]()
                 while not self._commands.empty():
                     self._commands.get_nowait()()
                 if self.turns is not None and self._turn >= self.turns:
@@ -916,11 +991,19 @@ class RingRun:
             time.sleep(0.05)
             nothing = np.full((n_bpm, turns), np.nan)
             status = np.full((n_bpm, turns), NO_BEAM)
+            times = self._turn_times(first, turns)
             self._writer.append(
-                first, nothing, nothing, np.zeros((n_bpm, turns)), status, (started, time.time())
+                first,
+                nothing,
+                nothing,
+                np.zeros((n_bpm, turns)),
+                status,
+                (started, time.time()),
+                times=times[:-1],
             )
             self._centroids, self.tunes = np.zeros((2, 0, 0)), None
             self._turn += turns
+            self._clock = float(times[-1])
             self._schedule.advance(self._turn)
             if self._cycle is not None:
                 self._after_ramp_chunk(first)
@@ -931,6 +1014,7 @@ class RingRun:
         to = float(momentum[0]) if momentum is not None else self._design[0]
         self._coordinates = rereferenced(self._coordinates, self._pc, to, self._design[1])
         self._pc = to
+        times = self._turn_times(first, turns)
         try:
             track = self._session.track_beam(
                 self._coordinates,
@@ -964,12 +1048,13 @@ class RingRun:
             )
             self._writer.protect_from = min(c["first"] for c in self._pending)
         finished = time.time()
-        self._writer.append(first, x, y, intensity, status, (started, finished), slow=slow)
+        self._writer.append(first, x, y, intensity, status, (started, finished), slow=slow, times=times[:-1])
         rate = turns / max(finished - started, 1e-6)
         self._rate = rate if self._rate is None else 0.7 * self._rate + 0.3 * rate
         self._coordinates = remaining
         self._pc = float(momentum[-1]) if momentum is not None else self._design[0]
         self._turn += turns
+        self._clock = float(times[-1])
         self._schedule.advance(self._turn)
         if lost:
             self._writer.event(self._turn, "loss", particles=lost, remaining=len(self._coordinates))
@@ -1000,12 +1085,17 @@ class RingRun:
             done, entering, out = self._transfer.extraction_turn(
                 self._session, line, self._coordinates, self.observe, self.options, self._line_options
             )
+            self.extracted.append((turn, done.left[out.kept]))
         finished = time.time()
         x, y, count = done.x[:, None], done.y[:, None], done.count[:, None]
         readings = self._bpms.read(x, y, count)
-        self._writer.append(turn, *readings, (started, finished), slow=self._bpms.systematic(x, y, count))
+        times = self._turn_times(turn, 1)
+        self._writer.append(
+            turn, *readings, (started, finished), slow=self._bpms.systematic(x, y, count), times=times[:-1]
+        )
         self._coordinates = done.particles
         self._turn += 1
+        self._clock = float(times[-1])
         self._schedule.advance(self._turn)
         # The kickers at their own settings again: a call's ramps set any pulse still to come, and a ring
         # left without beam tracks nothing to set them.
@@ -1072,16 +1162,27 @@ def _matched(session, options: Options, where: str) -> Matching:
     return ring_matching(session, closed, options, where)
 
 
+#: The species whose synchrotron radiation a ring tracks unless its run says otherwise (the user,
+#: 2026-11-11): electrons and positrons. Protons and ions radiate little, and are tracked without it.
+RADIATING_SPECIES = frozenset({"electron", "positron"})
+
+
+def default_effects(lattice: Lattice, branch: str, engine: str) -> frozenset[Effect]:
+    """What acts in a ring unless its run says otherwise: the RF, and for electrons and positrons
+    synchrotron radiation (mean damping, and quantum excitation with it) where the engine tracks it.
+    Not whether the ring ramps or has pulsed kickers: a run, or a task, states its effects to differ."""
+    conditions = lattice.initial_conditions(branch)
+    species = conditions.reference.species_ref if conditions and conditions.reference else None
+    return frozenset({Effect.LONGITUDINAL}) | (
+        _radiation(engine) if species in RADIATING_SPECIES else frozenset()
+    )
+
+
 def _radiation(engine: str) -> frozenset[Effect]:
     """The synchrotron radiation an engine tracks: mean damping, and quantum excitation with it."""
     effects = find_engine(engine).capabilities().effects
     wanted = (Effect.RADIATION_DAMPING, Effect.QUANTUM_EXCITATION)
     return frozenset(e for e in wanted if effects.get(e) is Support.NATIVE)
-
-
-def _gamma(lattice: Lattice, branch: str) -> float:
-    beta = reference("virtual ring", lattice, branch)["beta0"]
-    return 1.0 / math.sqrt(1.0 - beta * beta)
 
 
 def _bunch_summary(bunch: np.ndarray) -> dict[str, Any]:

@@ -244,8 +244,11 @@ class RFP(ParameterGroup):
     """RF cavity settings.
 
     At time t the RF phase is 2 pi frequency t + ``phase`` + phi0, where
-    ``zero_phase`` fixes phi0. The reference energy grows by ``dE_ref``
-    through the element.
+    ``zero_phase`` fixes phi0 and t is the time after the reference particle
+    arrives. In a line the reference energy grows by ``dE_ref`` through the
+    element where it is given (PALS), and otherwise by what the reference
+    particle gains, ``|q| V sin(phase + phi0)``; in a ring it does not change
+    (ADR 0023, :mod:`eicvibe.domain.lattice.reference`).
     """
 
     frequency: PositiveReal | None = _field(None, "Hz", "RF frequency")
@@ -258,7 +261,9 @@ class RFP(ParameterGroup):
     num_cells: PositiveInt | None = Field(None, description="Number of cavity cells")
     zero_phase: ZeroPhase = ZeroPhase.ACCELERATING
     L_active: PositiveReal | None = _field(None, "m", "Length with RF field; None means the element length")
-    dE_ref: Real = _field(0.0, "eV", "Reference energy change through the element")
+    dE_ref: Real | None = _field(
+        None, "eV", "Reference energy change through the element; None: the reference particle's gain"
+    )
 
     @model_validator(mode="after")
     def _unambiguous(self) -> Self:

@@ -2945,6 +2945,11 @@ export interface components {
             /** Engine */
             engine: string | null;
             /**
+             * Extraction Time
+             * @description s from the ramp's start to extraction
+             */
+            extraction_time: number;
+            /**
              * Extraction Turn
              * @description Turns from the ramp's start to extraction
              */
@@ -2955,6 +2960,11 @@ export interface components {
              */
             flattop: number;
             /**
+             * Flattop Time
+             * @description s from the ramp's start to the flattop, its turns added up
+             */
+            flattop_time: number;
+            /**
              * Flattop Turn
              * @description Turns from the ramp's start to the flattop
              */
@@ -2963,7 +2973,7 @@ export interface components {
             machine: string;
             /**
              * Period
-             * @description s, a turn
+             * @description s, a turn at injection (turns shorten as a beam below c speeds up)
              */
             period: number;
             /**

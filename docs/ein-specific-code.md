@@ -16,7 +16,7 @@ Line numbers are those of 2026-11-11.
   - `eicvibe.machines` is gone.
   - `eicvibe import FOLDER` and `eicvibe pulses FOLDER --solve` follow the folder's `import.yaml` and its pulse files' aims.
 - **The general code still assumes the EIN's physics and topology in places** (part B):
-  - β = 1 electrons;
+  - electrons: fixed since 2026-11-11 (β = 1 in the ramps, the RF frequency, radiation tied to a ramp or pulses) and 2026-11-12 (no acceleration inside a branch, ADR 0023);
   - one stored ring with one line in and one line out;
   - extraction defined by the septum's knife;
   - half-sine kickers, and the RCS's ramp waveform with one RF system;
@@ -57,23 +57,23 @@ Severity:
 
 | Assumption | Where | Severity |
 | --- | --- | --- |
-| A ramp's turn is the revolution at the speed of light: `ramp_period = L/c` | [domain/machine/ramps.py:189](../src/eicvibe/domain/machine/ramps.py#L189) | breaks (β < 1) |
-| The RF frequency is fixed at the session's β0 through a momentum ramp; `RFP.frequency` is not a setting | [engines/xsuite.py:284](../src/eicvibe/engines/xsuite.py#L284), [:704](../src/eicvibe/engines/xsuite.py#L704), [engines/trackpad.py:345](../src/eicvibe/engines/trackpad.py#L345), [engines/model.py:59](../src/eicvibe/engines/model.py#L59) | breaks (β < 1) |
-| A ramp's transition side is decided once, at injection | [virtual/ring.py:713](../src/eicvibe/virtual/ring.py#L713) | breaks (crossing transition) |
-| A ramp must radiate ("the RF program makes up for synchrotron radiation") | [virtual/ring.py:686](../src/eicvibe/virtual/ring.py#L686) | limits |
-| A ring radiates only if it ramps or has pulses, not by its species or energy: an electron ring without either never damps | [virtual/ring.py:218](../src/eicvibe/virtual/ring.py#L218) | breaks |
-| No acceleration inside a branch: the engines ignore `RFP.gradient`, `dE_ref`, `L_active` and `multipass_phase`; routes refuse a change of momentum except in a ring listed as accelerated; one rigidity per branch | [engines/xsuite.py:931](../src/eicvibe/engines/xsuite.py#L931), [engines/trackpad.py:877](../src/eicvibe/engines/trackpad.py#L877), [domain/lattice/routes.py:95](../src/eicvibe/domain/lattice/routes.py#L95), [domain/machine/power.py:215](../src/eicvibe/domain/machine/power.py#L215) | breaks / limits |
+| ~~A ramp's turn is the revolution at the speed of light~~ **Fixed 2026-11-11**: each turn lasts its own period (`ramp_timing`, ADR 0013) | [domain/machine/ramps.py](../src/eicvibe/domain/machine/ramps.py) | fixed |
+| ~~The RF frequency is fixed at the session's β0 through a momentum ramp~~ **Fixed 2026-11-11**: a cavity keeps its harmonic number in both engines. `RFP.frequency` is still not a setting | [engines/xsuite.py](../src/eicvibe/engines/xsuite.py) (`_track_kept`), [engines/trackpad.jl](../src/eicvibe/engines/trackpad.jl) (`centroids`), [engines/model.py:59](../src/eicvibe/engines/model.py#L59) | fixed; a setting: limits |
+| ~~A ramp's transition side is decided once, at injection~~ **Fixed 2026-11-11**: chosen turn by turn | [virtual/ring.py](../src/eicvibe/virtual/ring.py) (`_ramp_values`) | fixed |
+| ~~A ramp must radiate ("the RF program makes up for synchrotron radiation")~~ **Fixed 2026-11-11**: a ring ramps with or without radiation (ADR 0013) | [virtual/ring.py](../src/eicvibe/virtual/ring.py) (`_cannot_ramp`) | fixed |
+| ~~A ring radiates only if it ramps or has pulses, not by its species~~ **Fixed 2026-11-11**: electrons and positrons radiate by default, protons and ions do not; a task's `effects` turns it off (ADR 0013, 0021) | [virtual/ring.py](../src/eicvibe/virtual/ring.py) (`default_effects`) | fixed |
+| ~~No acceleration inside a branch~~ **Fixed 2026-11-12** (ADR 0023): a line's design reference follows its cavities' phases (or `dE_ref`), `gradient` and `L_active` read; magnets normalized at the reference where they are; routes compare momenta at their joins. `multipass_phase` and `ReferenceChangeP` are still ignored; TrackPad keeps one reference along a line (its optics there refused) | [domain/lattice/reference.py](../src/eicvibe/domain/lattice/reference.py), [engines/xsuite.py](../src/eicvibe/engines/xsuite.py) (`_pieces`, `_transverse`), [engines/trackpad.py](../src/eicvibe/engines/trackpad.py) (`_groups`, `_rereferenced`) | fixed; multipass: limits |
 | A branch given in fields (`Bn1`, `Bsol`) or with an EGun is "not for a lattice engine" (the preinjector's case) | [engines/model.py:171](../src/eicvibe/engines/model.py#L171) | limits |
-| Lines (an accumulator's, a route's) track without RF or radiation: a buncher or linac section in a line is a drift | [virtual/ring.py:224](../src/eicvibe/virtual/ring.py#L224), [virtual/route.py:93](../src/eicvibe/virtual/route.py#L93) | breaks |
-| Time stamps assume a constant revolution period | [virtual/history.py:227](../src/eicvibe/virtual/history.py#L227) | cosmetic |
+| ~~Lines (an accumulator's, a route's) track without RF~~ **Fixed 2026-11-12**: their RF acts (ADR 0023). They still track without radiation | [virtual/ring.py](../src/eicvibe/virtual/ring.py) (`_line_options`), [virtual/route.py](../src/eicvibe/virtual/route.py) | fixed; radiation in lines: limits |
+| ~~Time stamps assume a constant revolution period~~ **Fixed 2026-11-11** for the slow orbit's records. A capture's `TurnByTurn` still has one `revolution_period`, injection's | [virtual/history.py](../src/eicvibe/virtual/history.py) | fixed; a capture's period: cosmetic |
 
 ### Topology: the BAR's injection and extraction
 
 | Assumption | Where | Severity |
 | --- | --- | --- |
-| One stored ring per route. Everything before it is tracked as lines once; only the next line after it is tracked. RCS pulses on the `bar` route would push the bunch through the BAR as a line | [virtual/transfer.py:235-288](../src/eicvibe/virtual/transfer.py#L235) | breaks |
+| One stored ring per route: everything before it tracked as lines once, only the next line after it. **2026-11-11:** a commissioning task (ADR 0021) states its lines in and out, and several rings are tasks handing their beams on; the virtual accelerator's machines still infer it | [virtual/transfer.py:235-288](../src/eicvibe/virtual/transfer.py#L235) | breaks |
 | Extraction is by the aperture of the ring element after the fork, the knife. Without one there, nothing is extracted and nothing is said | [virtual/transfer.py:351-355](../src/eicvibe/virtual/transfer.py#L351) | breaks |
-| A ring that ramps cannot fire pulses, so the RCS cannot extract by kicker at flattop | [virtual/ring.py:769](../src/eicvibe/virtual/ring.py#L769), [:987](../src/eicvibe/virtual/ring.py#L987) | limits |
+| A ring that ramps cannot fire pulses, so the RCS cannot extract by kicker at flattop | [virtual/ring.py:1070](../src/eicvibe/virtual/ring.py#L1070) | limits |
 | One bunch per ring: the injected and stored bunches are one array | [virtual/pulses.py:86](../src/eicvibe/virtual/pulses.py#L86) | limits |
 | A line gets its optics from a fork only if the fork lands at its start | [engines/model.py:323](../src/eicvibe/engines/model.py#L323) | limits |
 | An occurrence is passed twice only in a ring with `turns`: no recirculation | [domain/lattice/routes.py:179](../src/eicvibe/domain/lattice/routes.py#L179) | limits |
@@ -86,9 +86,9 @@ Severity:
 | --- | --- | --- |
 | Pulses: half-sine only; one injection and one extraction program; one route, width and jitter for all of a ring's kickers | [domain/machine/pulses.py:27-94](../src/eicvibe/domain/machine/pulses.py#L27), [virtual/pulses.py:90](../src/eicvibe/virtual/pulses.py#L90) | limits |
 | Ramps: one waveform, the RCS sheet's `smooth-linear-smooth` with its fields, including `linear_end` (past the last spin resonance) | [domain/machine/ramps.py:59](../src/eicvibe/domain/machine/ramps.py#L59), [web/src/admin/RampPanel.tsx:175](../web/src/admin/RampPanel.tsx#L175) | limits |
-| One RF system: the voltage shared equally between the cavities, all at one phase; a harmonic cavity would be driven as accelerating | [domain/machine/ramps.py:163](../src/eicvibe/domain/machine/ramps.py#L163), [virtual/ring.py:752](../src/eicvibe/virtual/ring.py#L752) | breaks |
+| One RF system: the voltage shared equally between the cavities, all at one phase; a harmonic cavity would be driven as accelerating | [domain/machine/ramps.py:163](../src/eicvibe/domain/machine/ramps.py#L163), [virtual/ring.py:800](../src/eicvibe/virtual/ring.py#L800) | breaks |
 | One ramp and one set of pulses per ring. With several, the service keeps the last file; the CLI and `start_ring` keep the first. The RCS's 5, 10 and 18 GeV ramps cannot coexist | [va/service.py:127](../src/eicvibe/va/service.py#L127), [virtual/\_\_main\_\_.py:105](../src/eicvibe/virtual/__main__.py#L105), [notebook/\_\_init\_\_.py:212](../src/eicvibe/notebook/__init__.py#L212) | breaks |
-| A ramp's capture keeps all its turns in memory (the RCS's 10⁴ turns, not 10⁶) | [virtual/ring.py:739](../src/eicvibe/virtual/ring.py#L739) | limits |
+| A ramp's capture keeps all its turns in memory (the RCS's 10⁴ turns, not 10⁶) | [virtual/ring.py:786](../src/eicvibe/virtual/ring.py#L786) | limits |
 
 ### Devices made from the lattice
 
@@ -98,7 +98,7 @@ Severity:
 | A shared component is a bend, a septum: a shared quadrupole, BPM, corrector or cavity gets no device and no name | [domain/machine/generate.py:270](../src/eicvibe/domain/machine/generate.py#L270), [:375-407](../src/eicvibe/domain/machine/generate.py#L375) | breaks |
 | Every kicker gets a DC corrector supply, pulsed kickers too | [domain/machine/generate.py:289](../src/eicvibe/domain/machine/generate.py#L289) | limits |
 | RF stations only for `RFCavity`: crab cavities and guns get none | [domain/machine/generate.py:297](../src/eicvibe/domain/machine/generate.py#L297) | limits |
-| Without a registry, every instrument is a ring's BPM; a route's BPMs must be instruments even with one | [virtual/ring.py:94-113](../src/eicvibe/virtual/ring.py#L94), [virtual/route.py:54](../src/eicvibe/virtual/route.py#L54) | limits |
+| Without a registry, every instrument is a ring's BPM; a route's BPMs must be instruments even with one. (A BPM's acquisitions, buffer and resolution are its own since 2026-11-11, ADR 0022; its planes are not) | [virtual/ring.py:94-113](../src/eicvibe/virtual/ring.py#L94), [virtual/route.py:54](../src/eicvibe/virtual/route.py#L54) | limits |
 | Operations find correctors by `Kn0L`/`Ks0L` and quadrupoles by `Kn1`/`Kn1L` only, not by fields | [operations/model.py:23](../src/eicvibe/operations/model.py#L23) | limits |
 | Naming follows EIC-SEG-RSI-009 (EIC-wide, not EIN-only); `ring_sectors` is the ESR's tunnel | [domain/machine/naming.py:41](../src/eicvibe/domain/machine/naming.py#L41), [:208](../src/eicvibe/domain/machine/naming.py#L208) | limits / cosmetic |
 
@@ -120,6 +120,5 @@ Severity:
 
 - **The web errors editor drops each row's branch choice when it saves**, widening the errors to every branch. [ErrorsEditor.tsx:105](../web/src/components/ErrorsEditor.tsx#L105), [:125](../web/src/components/ErrorsEditor.tsx#L125)
 - **A machine's proposals are always computed with Xsuite**, whatever engine the machine runs. [va/service.py:834](../src/eicvibe/va/service.py#L834), [operations/model.py:70](../src/eicvibe/operations/model.py#L70)
-- **`add_bpms` gets duplicates and order wrong for names with `-`**, which the preinjector's names have. [store/device_files.py:350](../src/eicvibe/store/device_files.py#L350)
 - **The web client has no Extract action**, so an accumulator's extraction can be fired only through the API. [web/src/api/va.ts:93](../web/src/api/va.ts#L93)
 - **`eicvibe-virtual ring` and `start_ring` pass no pulses, route or delivered beam**, so from there the BAR runs as a plain ring that replaces its bunch on every injection. [virtual/\_\_main\_\_.py:159](../src/eicvibe/virtual/__main__.py#L159), [notebook/\_\_init\_\_.py:191](../src/eicvibe/notebook/__init__.py#L191)

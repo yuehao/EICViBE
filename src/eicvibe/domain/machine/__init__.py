@@ -1,6 +1,7 @@
 """Devices and channels of the control system, named after EIC-SEG-RSI-009 (ADR 0003)."""
 
 from .description import (
+    Acquisition,
     Bpm,
     MachineDescription,
     Naming,
@@ -37,7 +38,7 @@ from .power import (
     TransferService,
 )
 from .pulses import Kick, PulseAim, PulseProgram, PulseShape, RingPulses, pulse_problems, waveform
-from .ramps import EnergyRamp, RampProfile, RfProgram, ramp_cavities, ramp_period, ramp_problems
+from .ramps import EnergyRamp, RampProfile, RampTiming, RfProgram, ramp_cavities, ramp_problems, ramp_timing
 from .registry import (
     Calibration,
     CalibrationSource,
@@ -55,6 +56,7 @@ from .registry import (
 )
 
 __all__ = [
+    "Acquisition",
     "Bpm",
     "Calibration",
     "CalibrationSource",
@@ -83,6 +85,7 @@ __all__ = [
     "PulseProgram",
     "PulseShape",
     "RampProfile",
+    "RampTiming",
     "RfProgram",
     "RfStation",
     "RingPulses",
@@ -109,7 +112,7 @@ __all__ = [
     "parse_name",
     "pulse_problems",
     "ramp_cavities",
-    "ramp_period",
+    "ramp_timing",
     "ramp_problems",
     "ring_sectors",
     "slot_names",

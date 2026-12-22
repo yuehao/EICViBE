@@ -22,10 +22,11 @@ along the line, from the gun's 320 keV to 750 MeV, comes from tracking it, not f
 The reference particle of all three branches is the gun's (the bends at the gun's energy take the
 reference field). The gun carries its voltage, its field map's scaled by the deck, and no
 frequency: DC. Cavities carry their frequency, the deck's field amplitude times their length as
-voltage, and the deck's phase. Steerers are at zero: the deck's values correct the alignment
-errors of its run. The Wien filters' crossed electric and magnetic fields are not represented
-(drifts tagged ``WIEN_FILTER``). Names the survey does not give are chosen here, with the survey's own
-area prefix (the part of its names before the first ``-``).
+voltage, and the deck's phase, which is the deck's own and not relative to the beam's arrival; their
+``dE_ref`` is 0, the reference staying the gun's (ADR 0023). Steerers are at zero: the deck's values
+correct the alignment errors of its run. The Wien filters' crossed electric and magnetic fields are not
+represented (drifts tagged ``WIEN_FILTER``). Names the survey does not give are chosen here, with the
+survey's own area prefix (the part of its names before the first ``-``).
 """
 
 import math
@@ -51,6 +52,7 @@ from .xlsx import read_xlsx
 
 #: Instruments that are not BPMs, by tag.
 SCREEN, FARADAY_CUP, POLARIMETER = "SCREEN", "FARADAY_CUP", "POLARIMETER"
+CURRENT_MONITOR = "CURRENT_MONITOR"  # an integrating current transformer (ICT): the bunch's charge
 
 #: Survey and deck positions agree to this, m.
 _SAME = 1e-4
@@ -144,10 +146,10 @@ def build_preinjector(folder: str | Path, sources: PreinjectorSpec, machine: str
     prefix = main[0].name.split("-")[0]
     kicker = _spin_kicker(main, spin, prefix, sources.capture_cell)
     _main_line(lines[main_name], main, deck, bend, kicker, gun_voltage, notes, prefix, sources.ends_at)
-    _gun_line(lines[gun_name], gun, bend, notes, prefix, sources)
-    _spin_line(lines[spin_name], spin, kicker, notes, prefix)
 
     [dipole] = [r.name for r in main if r.element == "bend"]
+    _gun_line(lines[gun_name], gun, bend, dipole, notes, prefix, sources)
+    _spin_line(lines[spin_name], spin, kicker, notes, prefix)
     builder.connect_extraction(main_name, gun_name, via=(dipole, dipole), component=sources.shared.gun_dipole)
     builder.connect_extraction(
         main_name, spin_name, via=(kicker.name, kicker.name), component=sources.shared.spin_kicker
@@ -220,12 +222,14 @@ def _main_line(
                 continue  # a two-plane steerer is listed once per plane
             done.add((row.name, row.s1))
             line.add(row.name, ElementKind.KICKER)
-        elif kind == "bpm":
-            line.add(row.name, ElementKind.INSTRUMENT)
-        elif kind == "wien":  # the survey's name has no device letters, which an EIC name needs
-            name = row.name.replace(f"{prefix}-", f"{prefix}-wf")
+        elif kind == "bpm":  # a survey may give its BPMs a length (the button's), others none
+            line.add(row.name, ElementKind.INSTRUMENT, length=length)
+        elif kind == "wien":
+            name = row.name
+            if not _has_device(name, prefix):  # an EIC name needs device letters
+                name = row.name.replace(f"{prefix}-", f"{prefix}-wf")
+                notes.append(ImportNote("renamed", row.name, f"the survey's Wien filter is {name} here"))
             line.add(name, ElementKind.DRIFT, length=length, tags=("WIEN_FILTER",))
-            notes.append(ImportNote("renamed", row.name, f"the survey's Wien filter is {name} here"))
         elif kind == "solenoid":
             coils = [
                 e for e in by_start["solenoid"] if row.s1 / 100 - _SAME <= e.start < row.s2 / 100 - _SAME
@@ -270,17 +274,21 @@ def _main_line(
             line.add(
                 row.name, ElementKind.RFCAVITY, length=length,
                 RFP={"frequency": cell.values[-1] * 1e6, "voltage": cell.values[3] * 1e6 * length,
-                     "phase": _phase(cell.values[2]), "cavity_type": CavityType.STANDING_WAVE},
+                     "phase": _phase(cell.values[2]), "cavity_type": CavityType.STANDING_WAVE,
+                     "dE_ref": 0.0},
             )  # fmt: skip
         elif kind == "trwave":
+            # A structure is its input coupler's cell (a survey row of its own, or part of this one)
+            # and the travelling-wave cells after it: the deck's TRWAVE elements are its active length.
             start = pending_fringe.s1 if pending_fringe else row.s1
             cells = [e for e in by_start["trwave"] if row.s1 / 100 - _SAME <= e.start < row.s2 / 100 - _SAME]
             first = cells[0]
+            active = round(cells[-1].end - first.start, 7)
             line.add(
                 row.name, ElementKind.RFCAVITY, length=_metres(row.s2 - start),
-                RFP={"frequency": first.values[6] * 1e6, "voltage": first.values[3] * 1e6 * length,
+                RFP={"frequency": first.values[6] * 1e6, "voltage": first.values[3] * 1e6 * active,
                      "phase": _phase(first.values[2]), "cavity_type": CavityType.TRAVELING_WAVE,
-                     "L_active": length},
+                     "L_active": active, "dE_ref": 0.0},
             )  # fmt: skip
             pending_fringe = None
         else:
@@ -312,45 +320,81 @@ def _split_for_kicker(line: _Line, row: _Row, kicker: _Row, prefix: str) -> None
 
 
 def _gun_line(
-    line: _Line, rows: list[_Row], bend: DeckElement, notes: list, prefix: str, sources: PreinjectorSpec
+    line: _Line,
+    rows: list[_Row],
+    bend: DeckElement,
+    dipole: str,
+    notes: list,
+    prefix: str,
+    sources: PreinjectorSpec,
 ) -> None:
-    """From the gun dipole, reversed, to the Faraday cup; the rows before it are the main line's."""
+    """From the gun dipole (the main line's ``dipole``), reversed, to the Faraday cup; the rows before it
+    are the main line's. Its survey's names take the main survey's area prefix where they have another
+    (a side survey not renamed with the main one)."""
     start = next(k for k, r in enumerate(rows) if r.element == "bend")
     seen: set[tuple[str, float]] = set()
     chosen: list[str] = []
+    foreign: set[str] = set()
     for row in rows[start:]:
         kind, length = row.element, _metres(row.s2 - row.s1)
-        eic = row.name if row.name not in sources.reused_names else f"{row.name}:2"
+        given = row.name
+        area, dash, rest = given.partition("-")
+        if dash and area != prefix:
+            foreign.add(area)
+            row = _Row(**{**row.__dict__, "name": f"{prefix}-{rest}"})
+        reused = given in sources.reused_names or row.name in sources.reused_names
+        eic = row.name if not reused else f"{row.name}:2"
         if eic != row.name:
             chosen.append(eic)
         if kind == "bend":  # the gun dipole, named at its main-line traversal
             line.add(
-                row.name, ElementKind.BEND, eic=None, length=length, BendP=_gun_dipole(row, bend, main=False)
+                dipole, ElementKind.BEND, eic=None, length=length, BendP=_gun_dipole(row, bend, main=False)
             )
-        elif kind == "drift" and length > 0:
-            line.add(row.name, ElementKind.DRIFT, length=length)
+        elif kind == "drift":
+            if length > 0:
+                line.add(row.name, ElementKind.DRIFT, length=length)
         elif kind == "steerer":
             if (row.name, row.s1) in seen:
                 continue
             seen.add((row.name, row.s1))
-            line.add(row.name, ElementKind.KICKER, eic=eic)
+            line.add(row.name, ElementKind.KICKER, eic=eic, length=length)
         elif kind == "quad":
-            line.add(row.name, ElementKind.MULTIPOLE, tags=("QUAD_CORRECTOR",))
+            line.add(row.name, ElementKind.MULTIPOLE, length=length, tags=("QUAD_CORRECTOR",))
         elif kind == "bpm":
-            line.add(row.name, ElementKind.INSTRUMENT)
+            line.add(row.name, ElementKind.INSTRUMENT, length=length)
         elif kind == "solenoid":  # the gun line's own solenoid, at its requirements' field
             line.add(
                 row.name, ElementKind.SOLENOID, length=length, SolenoidP={"Bsol": sources.gun_line_solenoid}
             )
         elif kind == "yag":
-            chosen.append(name := row.name.replace(f"{prefix}-", f"{prefix}-yag"))
-            line.add(name, ElementKind.INSTRUMENT, tags=(SCREEN,))
+            chosen.append(name := _with_device(row.name, prefix, "yag"))
+            line.add(name, ElementKind.INSTRUMENT, length=length, tags=(SCREEN,))
+        elif kind == "ict":
+            chosen.append(name := _with_device(row.name, prefix, "ict"))
+            line.add(name, ElementKind.INSTRUMENT, length=length, tags=(CURRENT_MONITOR,))
         elif kind == "valve":
-            chosen.append(eic := f"{prefix}-vlv{row.name.removeprefix(f'{prefix}-')}")
+            chosen.append(eic := _with_device(row.name, prefix, "vlv"))
             line.add(f"{row.name}-valve", ElementKind.MARKER, eic=eic, tags=("VALVE",))
-        elif kind == "faraday cup":
-            chosen.append(eic := f"{prefix}-fc{row.name.removeprefix(f'{prefix}-')}")
-            line.add(f"{row.name}-fc", ElementKind.INSTRUMENT, eic=eic, tags=(FARADAY_CUP,))
+        elif kind in ("faraday cup", "faraday"):
+            chosen.append(eic := _with_device(row.name, prefix, "fc"))
+            line.add(f"{row.name}-fc", ElementKind.INSTRUMENT, eic=eic, length=length, tags=(FARADAY_CUP,))
+        else:  # kept as a drift, so that what follows stays where the survey puts it
+            if length > 0:
+                line.add(row.name, ElementKind.DRIFT, length=length)
+            notes.append(
+                ImportNote(
+                    "skipped", row.name, f"a gun-line {row.element!r} is not represented", Severity.WARNING
+                )
+            )
+    if foreign:
+        notes.append(
+            ImportNote(
+                "renamed",
+                line.branch,
+                f"the gun survey's names in area {', '.join(sorted(foreign))} take the "
+                f"main survey's, {prefix}",
+            )
+        )
     notes.append(
         ImportNote("names", line.branch, f"the gun line's {', '.join(chosen)}: the survey names them like "
                    "main-line elements, or without device letters")
@@ -362,7 +406,13 @@ def _spin_line(line: _Line, rows: list[_Row], kicker: _Row, notes: list, prefix:
     survey gives none; each is the main line's position (cm) where it is."""
     origin = kicker.s1 - kicker.local
     start = next(k for k, r in enumerate(rows) if r.element == "kicker")
+    end = rows[start].s1
+    gaps = []
     for row in rows[start:]:
+        if row.s1 > end + _SAME * 100:  # the survey leaves a space without a row: a drift
+            gaps.append(f"{end:g} to {row.s1:g} cm")
+            line.add(f"{prefix}-dt{round(origin + row.s1)}", ElementKind.DRIFT, length=_metres(row.s1 - end))
+        end = max(end, row.s2)
         kind, length = row.element, _metres(row.s2 - row.s1)
         at = round(origin + row.s2)
         if kind == "kicker":  # named at its main-line traversal
@@ -383,11 +433,31 @@ def _spin_line(line: _Line, rows: list[_Row], kicker: _Row, notes: list, prefix:
         elif kind == "drift" and length > 0:
             line.add(f"{prefix}-dt{at}", ElementKind.DRIFT, length=length)
         elif kind == "steer":
-            line.add(f"{prefix}-thv{at}", ElementKind.KICKER)
+            line.add(f"{prefix}-thv{at}", ElementKind.KICKER, length=length)
         elif kind == "quad":
             line.add(f"{prefix}-q{at}", ElementKind.QUADRUPOLE, length=length)
         elif kind == "mott":
-            line.add(f"{prefix}-mott{at}", ElementKind.INSTRUMENT, tags=(POLARIMETER,))
+            line.add(f"{prefix}-mott{at}", ElementKind.INSTRUMENT, length=length, tags=(POLARIMETER,))
+        else:
+            if length > 0:
+                line.add(f"{prefix}-dt{at}", ElementKind.DRIFT, length=length)
+            notes.append(
+                ImportNote(
+                    "skipped",
+                    line.branch,
+                    f"a spin-line {row.element!r} is not represented",
+                    Severity.WARNING,
+                )
+            )
+    if gaps:
+        notes.append(
+            ImportNote(
+                "gaps",
+                line.branch,
+                f"the spin survey has no rows from {', '.join(gaps)}: drifts there",
+                Severity.WARNING,
+            )
+        )
     notes.append(
         ImportNote("names", line.branch, "the spin line's elements are unnamed in its survey: their names "
                    "here "
@@ -446,26 +516,45 @@ def _survey(path: Path) -> list[_Row]:
 
 
 def _spin_survey(path: Path) -> list[_Row]:
-    """Rows of the spin diagnostic survey (s1, element, s2, length, X, Y, Z, theta; cm and degrees),
-    its bends' angles from the change of theta."""
+    """Rows of the spin diagnostic survey (its columns s1, element, s2 and theta found by their headings;
+    cm and degrees), its bends' angles from the change of theta (a row without one keeps the last)."""
     [sheet, *_] = read_xlsx(path).values()
+    header = [cell.strip().lower() for cell in sheet[0]]
+
+    def column(start: str) -> int:
+        found = [k for k, title in enumerate(header) if title.startswith(start)]
+        if not found:
+            raise ValueError(f"{path.name}: no column headed {start!r} in {sheet[0]}")
+        return found[0]
+
+    s1, element, s2, theta_at = column("s1"), column("element"), column("s2"), column("theta")
     rows, theta = [], 0.0
     for cells in sheet[1:]:
-        if len(cells) < 3 or not cells[1]:
+        if len(cells) <= max(s1, element, s2) or not cells[element].strip():
             continue
-        new_theta = _float(cells, 7)
+        new_theta = _float(cells, theta_at) if theta_at < len(cells) and cells[theta_at] != "" else theta
         rows.append(
             _Row(
-                "",
-                cells[1].strip().lower(),
-                float(cells[0]),
-                float(cells[2]),
+                cells[1].strip() if element > 1 else "",
+                cells[element].strip().lower(),
+                float(cells[s1]),
+                float(cells[s2]),
                 angle=new_theta - theta,
                 theta=new_theta,
             )
         )
         theta = new_theta
     return rows
+
+
+def _has_device(name: str, prefix: str) -> bool:
+    """Whether a survey name has device letters after its area prefix (``pre-wien255``, not ``pre-255``)."""
+    return name.removeprefix(f"{prefix}-")[:1].isalpha()
+
+
+def _with_device(name: str, prefix: str, device: str) -> str:
+    """A survey name with ``device``'s letters after its area prefix where it has none."""
+    return name if _has_device(name, prefix) else f"{prefix}-{device}{name.removeprefix(f'{prefix}-')}"
 
 
 def _phase(degrees: float) -> float:

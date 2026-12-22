@@ -42,7 +42,7 @@ def test_an_operator_ramps_a_ring_and_it_comes_back_to_injection(server):
     client, people = server
     body = {"name": "Synchrotron", "kind": "ring", "target": "ring", "fidelity": "fast", "particles": 8}
     made = people["admin"].post("/api/v1/va/machines", json=body | {"rate": 20000}).json()
-    assert made["ramp"] == "demo" and made["engine"] is None  # Xsuite, for its radiation
+    assert made["ramp"] == "demo" and made["engine"] is None  # Xsuite, the faster for a ramp
     people["olga"].post(f"/api/v1/va/machines/{made['id']}/start", json={"reason": "to ramp"})
     for _ in range(300):
         state = machine(client, made["id"])

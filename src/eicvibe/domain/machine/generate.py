@@ -45,10 +45,10 @@ names, so renaming areas or tokens keeps every device's identity.
 """
 
 import math
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 
-from ..lattice import ElementKind, Lattice, has_fields, strength_parameter
+from ..lattice import ElementKind, Lattice, PlacedElement, has_fields, strength_parameter
 from .description import (
     Bpm,
     MachineDescription,
@@ -62,15 +62,16 @@ from .description import (
     default_area,
 )
 from .naming import NamingArea, NamingScheme
-from .power import CircuitMagnet, PolynomialTransfer, design_value, is_field, rigidity
+from .power import CircuitMagnet, PolynomialTransfer, design_value, is_field, rigidity, rigidity_at
 from .registry import MachineRegistry
 
 #: Placeholder field per ampere: T/m for a quadrupole, T/m^2 for a sextupole, T/m^3 for an octupole.
 PLACEHOLDER_GRADIENT_PER_AMPERE = {1: 0.1, 2: 1.0, 3: 10.0}
 #: Placeholder solenoid field per ampere, T.
 PLACEHOLDER_SOLENOID_PER_AMPERE = 1e-3
-#: Instruments that are not BPMs, by tag: they get no position channels.
-NOT_BPMS = frozenset({"SCREEN", "FARADAY_CUP", "POLARIMETER"})
+#: Instruments that are not BPMs, by tag: they get no position channels. A design file's monitors may be
+#: any of these (a recipe tags them: ADR 0020).
+NOT_BPMS = frozenset({"SCREEN", "FARADAY_CUP", "POLARIMETER", "CURRENT_MONITOR", "COLLIMATOR"})
 #: Placeholder integrated corrector field per ampere, T m.
 PLACEHOLDER_CORRECTOR_PER_AMPERE = 1e-3
 #: Placeholder dipole field per ampere, T.
@@ -266,7 +267,11 @@ def _strings(placements: list) -> list[list]:
 
 
 def _describe_branch(lattice, layout, series: frozenset, supplies: list, bpms: list, rf: list) -> None:
-    branch_rigidity = rigidity(lattice, layout.id)
+    rigidity(lattice, layout.id)  # a branch needs its reference; a line's cavities change it (ADR 0023)
+
+    def rho(placement) -> float:
+        return rigidity_at(lattice, placement.id)
+
     placements = [p for p in layout.placements if lattice.component_of(p.id) is None]
     fields = _by_fields(placements)
     string_of = {}
@@ -279,18 +284,16 @@ def _describe_branch(lattice, layout, series: frozenset, supplies: list, bpms: l
             string = string_of.get(placement.id)
             if string is None:
                 supplies.append(
-                    _magnet_supply(
-                        [placement], f"{layout.branch.name}/{placement.name}", branch_rigidity, fields
-                    )
+                    _magnet_supply([placement], f"{layout.branch.name}/{placement.name}", rho, fields)
                 )
             elif placement.id == string[0].id:  # the first magnet of a string brings in the whole string
                 families = sorted({p.definition.name for p in string})
-                supplies.append(_magnet_supply(string, "+".join(families), branch_rigidity, fields))
+                supplies.append(_magnet_supply(string, "+".join(families), rho, fields))
         elif kind is ElementKind.KICKER:
             supplies.append(_corrector_supply(placement, f"{layout.branch.name}/{placement.name}", fields))
         elif kind is ElementKind.SOLENOID:
             supplies.append(
-                _solenoid_supply(placement, f"{layout.branch.name}/{placement.name}", branch_rigidity, fields)
+                _solenoid_supply(placement, f"{layout.branch.name}/{placement.name}", rho(placement), fields)
             )
         elif kind is ElementKind.INSTRUMENT and not NOT_BPMS & set(placement.element.tags):
             bpms.append(Bpm(occurrence=placement.id))
@@ -300,7 +303,9 @@ def _describe_branch(lattice, layout, series: frozenset, supplies: list, bpms: l
             rf.append(RfStation(occurrence=placement.id, voltage=(0.0, top)))
 
 
-def _magnet_supply(members: list, key: str, branch_rigidity: float, fields: bool = False) -> Supply:
+def _magnet_supply(
+    members: list, key: str, rho: Callable[[PlacedElement], float], fields: bool = False
+) -> Supply:
     """One supply driving ``members`` in series, or one magnet alone.
 
     The supply's range covers twice the largest design current, or at least
@@ -322,7 +327,7 @@ def _magnet_supply(members: list, key: str, branch_rigidity: float, fields: bool
             )
         )
         per_length = design if thin or not parameter.endswith("L") else design / placement.length
-        scale = 1.0 if is_field(parameter) else branch_rigidity
+        scale = 1.0 if is_field(parameter) else rho(placement)
         tops.append(2.0 * abs(per_length) * scale / transfer.coefficients[1])
         designs.append(design)
     top = _round_up(max(*tops, PLACEHOLDER_MAGNET_CURRENT))
@@ -354,7 +359,7 @@ def _corrector_supply(placement, key: str, fields: bool = False) -> Supply:
     return Supply(key=key, circuits=circuits)
 
 
-def _solenoid_supply(placement, key: str, branch_rigidity: float, fields: bool = False) -> Supply:
+def _solenoid_supply(placement, key: str, rigidity_there: float, fields: bool = False) -> Supply:
     """A solenoid's own supply, setting its field (``Bsol``) or normalized strength (``Ksol``) as the
     lattice gives it; its range twice the design current, or at least
     :data:`PLACEHOLDER_MAGNET_CURRENT`."""
@@ -363,7 +368,7 @@ def _solenoid_supply(placement, key: str, branch_rigidity: float, fields: bool =
     parameter = "SolenoidP.Bsol" if by_field else "SolenoidP.Ksol"
     design = design_value(placement, parameter)
     transfer = PolynomialTransfer(coefficients=(0.0, PLACEHOLDER_SOLENOID_PER_AMPERE), field_unit="T")
-    field = abs(design) * (1.0 if by_field else branch_rigidity)
+    field = abs(design) * (1.0 if by_field else rigidity_there)
     top = _round_up(max(2.0 * field / PLACEHOLDER_SOLENOID_PER_AMPERE, PLACEHOLDER_MAGNET_CURRENT))
     magnet = CircuitMagnet(
         occurrences=(placement.id,), parameter=parameter, transfer=transfer, polarity=-1 if design < 0 else 1
@@ -386,7 +391,7 @@ def _shared_supply(lattice: Lattice, component, magnet: SharedMagnet) -> Supply:
         if bend is None or placed.length == 0.0:
             raise ValueError(f"{placed.name!r} must be a bend with length to be driven by a supply")
         fields.append(bend.angle_ref / placed.length)
-        rigidities.append(rigidity(lattice, placed.branch_id))
+        rigidities.append(rigidity_at(lattice, placed.id))
     if any(
         not math.isclose(f * r, fields[0] * rigidities[0], rel_tol=1e-9)
         for f, r in zip(fields, rigidities, strict=True)

@@ -21,7 +21,7 @@ from typing import Self
 from pydantic import Field, model_validator
 
 from ..lattice import Lattice
-from ..lattice._base import DomainModel, Id, Label, Real
+from ..lattice._base import DomainModel, Id, Label, NonNegativeReal, PositiveInt, Real
 from ..lattice.ids import derived_id
 from .naming import EicName, NamingArea, NamingScheme, non_lattice_name, slot_names
 from .power import CircuitMagnet, PowerCircuit
@@ -104,10 +104,28 @@ class Supply(DomainModel):
         return self
 
 
+class Acquisition(DomainModel):
+    """One way a BPM reads the beam (ADR 0022), as its electronics offer it: each reading the mean of
+    ``turns`` turns (1: turn by turn; a single pass's shot), its buffer keeping the latest ``buffer``
+    readings, each with ``resolution`` noise (mm rms at full intensity; None: the error model's,
+    its turn-by-turn or its orbit resolution)."""
+
+    name: Label
+    turns: PositiveInt = 1
+    buffer: PositiveInt
+    resolution: NonNegativeReal | None = None
+
+
 class Bpm(DomainModel):
     occurrence: Id
     unit: str = "mm"
     scale: Real = Field(1e3, description="Channel units per metre")
+    type: Label | None = Field(
+        None, description="Its kind of electronics: the acquisitions of bpm_types[type]"
+    )
+    acquisitions: tuple[Acquisition, ...] = Field(
+        (), description="Its own acquisitions, in place of its type's (ADR 0022)"
+    )
 
 
 class RfStation(DomainModel):
@@ -127,6 +145,10 @@ class MachineDescription(DomainModel):
     naming: Naming = Field(default_factory=Naming)
     supplies: tuple[Supply, ...] = ()
     bpms: tuple[Bpm, ...] = ()
+    bpm_types: dict[Label, tuple[Acquisition, ...]] = Field(
+        default_factory=dict,
+        description="Kinds of BPM electronics and what each offers; a BPM without a type has `default`'s",
+    )
     rf: tuple[RfStation, ...] = ()
     tune_monitors: tuple[TuneMonitor, ...] = ()
 
@@ -136,7 +158,23 @@ class MachineDescription(DomainModel):
         duplicates = sorted({k for k in keys if keys.count(k) > 1})
         if duplicates:
             raise ValueError(f"duplicate supply {', '.join(duplicates)}")
+        if unknown := sorted({b.type for b in self.bpms if b.type and b.type not in self.bpm_types}):
+            raise ValueError(f"BPMs of no bpm_types entry: {', '.join(unknown)}")
+        for name, acquisitions in [
+            *self.bpm_types.items(),
+            *((b.occurrence, b.acquisitions) for b in self.bpms),
+        ]:
+            names = [a.name for a in acquisitions]
+            if len(set(names)) != len(names):
+                raise ValueError(f"{name}: an acquisition named twice")
         return self
+
+    def acquisitions(self, bpm: Bpm) -> tuple[Acquisition, ...]:
+        """What a BPM offers (ADR 0022): its own acquisitions, else its type's, else the `default` type's;
+        none where nothing is declared (its readings are then the run's to choose)."""
+        if bpm.acquisitions:
+            return bpm.acquisitions
+        return self.bpm_types.get(bpm.type or "default", ())
 
 
 def default_area(lattice: Lattice, branch: str) -> NamingArea:

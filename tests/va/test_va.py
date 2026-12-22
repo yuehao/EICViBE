@@ -3,7 +3,7 @@
 import hashlib
 import threading
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 
 import pytest
 
@@ -246,6 +246,39 @@ def test_originals_are_the_machine_files_values():
     assert plain.lattice_values({}, [channel])[(quad.id, "MagneticMultipoleP.Kn1")] == 0.4
     rf = next(n for n in plain.settings if n.endswith(":sp:phase"))
     assert plain.settings[rf].original == pytest.approx(90.0)  # degrees, from the lattice's pi/2
+
+
+@pytest.mark.parametrize("name", ["xsuite", "trackpad"])
+def test_a_dipole_supply_at_0_a_gives_no_field(name):
+    """From the supply's current to the beam: at 0 A it leaves the line's dipole as it does at a
+    microampere, off the reference that turns away, and at its original current on it."""
+    from eicvibe.domain.lattice import LatticeBuilder, SequentialIds
+    from eicvibe.domain.machine import generate_registry
+    from eicvibe.engines import engine
+    from eicvibe.engines.contracts import Options, OrbitRequest
+
+    if not engine(name).available():
+        pytest.skip(f"{name} is not installed here")
+    b = LatticeBuilder("line", ids=SequentialIds())
+    b.define("BEG", "BeginningEle", ReferenceP={"species_ref": "electron", "pc_ref": 1e9})
+    b.define("B", "Bend", length=2.0, BendP={"angle_ref": 0.05})
+    b.define("D", "Drift", length=1.0)
+    b.add_branch("line", "linac", ["BEG", "D", "B", "D"])
+    lattice = b.build()
+    settings = MachineSettings(lattice, generate_registry(lattice, "line"), {})
+    [(supply, setting)] = settings.settings.items()
+    options = Options(effects=frozenset())
+    request = OrbitRequest(options=options, initial=(0.0, 0.0, 0.0, 0.0, 0.0, 0.0))
+
+    def end(current: float) -> float:
+        """x at the line's end (m), its supply set to ``current``."""
+        with_it = settings.start_values({supply: current})
+        with closing(engine(name).open(lattice, lattice.layout("line").id, options, with_it)) as session:
+            return session.orbit(request).x[-1]
+
+    assert setting.limits[0] == 0.0 and end(setting.original) == pytest.approx(0.0, abs=1e-10)
+    assert end(0.0) == pytest.approx(0.1, rel=0.01)  # 0.05 rad over half the dipole and the drift
+    assert end(0.0) == pytest.approx(end(1e-6), rel=1e-6)
 
 
 def test_a_server_without_a_virtual_accelerator_says_so(tmp_path):

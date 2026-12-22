@@ -19,7 +19,7 @@ other turns nothing does. :class:`Injector` makes the bunches sent down the line
 """
 
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import numpy as np
@@ -212,6 +212,9 @@ class Turn:
     kept: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=int))
     """Which particles ``particles`` are: on an injection turn, of the stored then the injected ones; on
     an extraction turn, of the stored ones."""
+    left: np.ndarray = field(default_factory=lambda: np.zeros((0, 6)))
+    """On an extraction turn, the particles that left the ring at the fork, where the line starts (before
+    its first element): in the order of those entering it."""
 
 
 @dataclass(frozen=True)
@@ -384,6 +387,7 @@ class RingTransfer:
         staying = upto.kept[stays]
         kept = staying[rest.kept] if rest is not None else staying
         turn = _turn(observe, [upto, rest], rest.particles if rest is not None else p[stays], lost, kept)
+        turn = replace(turn, left=p[~stays][entering.kept])
         return turn, entering.particles, out
 
 
