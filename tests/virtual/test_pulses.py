@@ -10,6 +10,7 @@ pytest.importorskip("xtrack")
 
 from eicvibe.engines import engine  # noqa: E402
 from eicvibe.engines.contracts import Options  # noqa: E402
+from eicvibe.store.beams import DeliveredBeam  # noqa: E402
 from eicvibe.virtual import Beam, BpmHistory, RingRun, RingTransfer, fire, pass_through  # noqa: E402
 from eicvibe.virtual.schedule import Schedule  # noqa: E402
 from tests.virtual.accumulator import (  # noqa: E402
@@ -115,6 +116,17 @@ def test_the_schedule_gives_a_kicker_its_setting_and_pulse_and_leaves_it_at_its_
     assert s.pulses == [] and s.window(16, 4)[1] == []
 
 
+def test_a_kicker_whose_pulse_ends_without_beam_is_due_at_its_setting(toy):
+    lattice, _, transfer = toy
+    k = kicker(lattice, "K_1")
+    s = Schedule({k: 5e-5}, design=lambda key: 0.0, to_engine=dict)
+    firing = fire(pulses(injection=(1e-3, 0, 0)), "injection", lattice, transfer.landing, 10, period())
+    s.pulses.append(firing)
+    assert s.advance(11) == {} and s.pulses  # the beam is lost on the pulse's turn: the engine is left at it
+    assert s.advance(40, tracked=False) == {key: (5e-5 if key == k else 0.0) for key in firing.keys}
+    assert s.pulses == []
+
+
 def test_a_pulse_owns_its_kicker_over_a_change_still_ramping_in(toy):
     lattice, _, transfer = toy
     k = kicker(lattice, "K_1")
@@ -184,7 +196,7 @@ def test_on_an_extraction_turn_what_the_bump_takes_over_the_knife_goes_into_the_
     assert len(on_axis.particles) == 0  # the bunch's centre leaves: about 30 mm out
 
 
-def run(toy, folder, program, turns: int, values=None) -> RingRun:
+def run(toy, folder, program, turns: int, values=None, delivered=None, charge=None) -> RingRun:
     lattice, fill, _ = toy
     return RingRun(
         lattice,
@@ -192,7 +204,8 @@ def run(toy, folder, program, turns: int, values=None) -> RingRun:
         folder,
         engine="xsuite",
         effects=frozenset(),
-        beam=Beam(particles=20, emittance_x=1e-9, emittance_y=1e-9),
+        beam=Beam(particles=20, emittance_x=1e-9, emittance_y=1e-9, charge=charge),
+        delivered=delivered,
         turns=turns,
         buffer_turns=128,
         chunk=64,
@@ -237,6 +250,37 @@ def test_an_accumulator_adds_each_bunch_its_line_brings_to_the_stored_one(toy, t
     # The BPMs after where it lands read twice the charge from that turn on; those before, from the next.
     assert tbt.x.intensity[after[0]].tolist() == pytest.approx([1.0, 1.0, 2.0, 2.0])
     assert tbt.x.intensity[0].tolist() == pytest.approx([1.0, 1.0, 1.0, 2.0])
+
+
+def delivered(lattice, charge: float, particles: int = 12) -> DeliveredBeam:
+    """A small bunch delivered at the injection line's start."""
+    sizes = [1e-4, 1e-5, 1e-4, 1e-5, 1e-3, 1e-4]
+    bunch = np.random.default_rng(5).standard_normal((particles, 6)) * sizes
+    pc = lattice.initial_conditions(lattice.layout("inj").id).reference.pc_ref
+    return DeliveredBeam("inj", bunch, charge, pc, {"code": "test"})
+
+
+def test_an_accumulator_holds_the_charge_of_the_beam_delivered_to_it(toy, tmp_path):
+    """Each bunch is a sample of the delivered beam (12 particles, fewer than the 20 sampled), at its
+    charge, unless the run's beam gives one of its own."""
+    beam = delivered(toy[0], 1.7e-9)
+    for own, charge in ((None, 1.7), (0.5e-9, 0.5)):
+        folder = tmp_path / str(own)
+        ring = run(toy, folder, pulses(), 100, delivered=beam, charge=own)
+        ring.plan(50, "inject")
+        with ring:
+            ring.wait()
+        assert ring.error is None and ring.sent == 12
+        history = BpmHistory.open(folder)
+        assert [e["particles"] for e in history.events() if e["kind"] == "inject"] == [12, 12]
+        intensity = history.turn_by_turn(0, 100).x.intensity[0]
+        assert intensity[45] == pytest.approx(charge) and intensity[95] == pytest.approx(2 * charge)
+        told = history.info.beam
+        assert told["charge"] == pytest.approx(charge * 1e-9)
+        assert told["injected"]["delivered"]["charge"] == 1.7e-9
+    # A ring whose bunches do not come down the lines has Gaussians of its own, whatever is delivered.
+    ring = run(toy, tmp_path / "own", pulses(injection=None), 32, delivered=beam)
+    assert (ring.sent, ring.charge) == (20, 1e-9)
 
 
 def test_a_ring_extracts_its_stored_bunch_into_the_line_after_it(toy, tmp_path):

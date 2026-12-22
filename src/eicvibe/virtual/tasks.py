@@ -207,12 +207,10 @@ def _ring(folder, machine, task: Task, name, runs, directory, jitter, common, ti
         turn, particles = run.extracted[-1]
         line = lattice.layout(task.extraction.into)
         reference = lattice.initial_conditions(line.id).reference.pc_ref
-        sent = min(task.beam.particles, len(delivered.particles)) if delivered else task.beam.particles
-        share = task.beam.charge / sent  # each macroparticle's
         out = DeliveredBeam(
             task.extraction.into,
             particles,
-            share * len(particles),
+            run.charge / run.sent * len(particles),  # each macroparticle's share
             reference,
             {"task": name, "run": run.run_id, "turn": turn, "note": "extracted, where the line starts"},
         )

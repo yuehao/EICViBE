@@ -71,7 +71,9 @@ class TaskBeam(_Model):
         None, alias="from", description="A task whose latest run's output it starts with"
     )
     particles: PositiveInt = 100
-    charge: PositiveFloat = 1e-9
+    charge: PositiveFloat | None = Field(
+        None, description="C, each bunch's; by default the delivered beam's (or the task's), else 1 nC"
+    )
     emittance_x: NonNegativeFloat = 1e-8
     emittance_y: NonNegativeFloat = 1e-9
     sigma_delta: NonNegativeFloat = 5e-4
@@ -171,6 +173,10 @@ class Task(_Model):
                 raise ValueError(f"a {self.kind} task has no path or shots: its beam comes by `injection`")
             if (self.kind == "ramp") != (self.ramp is not None):
                 raise ValueError("a ramp task names its ramp profile, and only a ramp task does")
+            if (self.beam.delivered or self.beam.source) and self.injection is None:
+                raise ValueError(
+                    f"a {self.kind} task's delivered beam comes by its `injection`, which it does not give"
+                )
             if self.injection and self.extraction and self.injection.pulses != self.extraction.pulses:
                 raise ValueError("a ring's injection and extraction are programs of one pulse file")
             if any(e.do == "extract" for e in self.events) and self.extraction is None:

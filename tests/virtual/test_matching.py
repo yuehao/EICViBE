@@ -78,6 +78,27 @@ def test_with_rf_the_bunch_length_is_matched_and_stays(ring):
     assert breathing.min() / breathing[0] < 0.5  # a mismatched bunch breathes
 
 
+@pytest.mark.parametrize("options", [SIX, FOUR], ids=["with RF", "without"])
+def test_a_bunch_is_off_centre_by_a_betatron_oscillation_as_a_sample_is(ring, options):
+    """Its transverse centre is sqrt(2/n) of its size off in each mode, whatever the sample: the line a tune
+    monitor reads. Centred exactly, it would keep only the synchrotron sidebands (ADR 0023)."""
+    lattice, stable = ring
+    _, closed, matching = matched(lattice, stable, options)
+    phases = []
+    for seed in range(4):
+        for n in (2, 50, 1000):
+            beam = Beam(particles=n)
+            bunch = matching.bunch(np.random.default_rng(seed), beam)
+            centre = np.linalg.solve(matching.W, bunch.mean(axis=0) - closed)
+            for mode, emittance in ((centre[:2], beam.emittance_x), (centre[2:4], beam.emittance_y)):
+                assert np.hypot(*mode) == pytest.approx(math.sqrt(2 * emittance / n), rel=1e-6)
+            assert abs(bunch[:, 5].mean() - closed[5]) < 1e-3 * beam.sigma_delta / math.sqrt(n) + 1e-9
+            phases.append(math.atan2(centre[3], centre[2]))
+    assert np.std(phases) > 0.5  # the phase is the sample's
+    one = matching.bunch(np.random.default_rng(0), Beam(particles=1))
+    assert np.array_equal(one[0], closed)  # the centroid alone: on the closed orbit
+
+
 def test_rf_that_holds_no_bunch_is_matched_transversely(ring):
     lattice, stable = ring
     _, _, matching = matched(lattice, {key: 0.0 for key in stable}, SIX)  # the crest, above transition

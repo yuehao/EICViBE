@@ -977,8 +977,8 @@ class VirtualAccelerator:
 
         Once its settings have ramped and the BPMs (or the tune monitor) have measured after the
         ramp; until then the answer says when. Orbits are compared as changes (the BPMs' hidden
-        offsets cancel), tunes as changes too (a tune monitor may see a synchrotron sideband,
-        which moves with the tune).
+        offsets cancel), tunes as changes too (a monitor that has locked on a synchrotron sideband
+        still shows the change: the sideband moves with the tune).
         """
         row = self.store.proposal(ident)
         instance = self._instance(row["machine"])
@@ -992,12 +992,15 @@ class VirtualAccelerator:
         settled = row["applied_turn"] + instance.spec.ramp_turns
         proposal, context = row["proposal"], row["proposal"].get("context", {})
         if operation(row["operation"]).verified_by == "tunes":
-            reading = self.tunes(row["machine"])
+            reading, whole = self.tunes(row["machine"]), instance.run.whole_tune_turns
             ready = (
-                reading is not None and reading["settled"] and reading["turn"] - reading["turns"] >= settled
+                reading is not None
+                and reading["settled"]
+                and reading["turns"] >= whole
+                and reading["turn"] - reading["turns"] >= settled
             )
             if not ready:
-                return row | {"verification": {"ready": False, "until": settled + instance.run.tune_turns}}
+                return row | {"verification": {"ready": False, "until": settled + whole}}
             verification = _verify_tunes(proposal, context.get("tunes_before"), reading)
         else:
             samples = self._orbit_samples(instance)

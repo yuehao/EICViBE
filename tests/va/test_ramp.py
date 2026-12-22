@@ -142,5 +142,5 @@ def test_a_notebook_ramps_a_ring_and_reads_its_ramp_and_tunes(server):
             except VaError as error:
                 assert error.status == 404
                 time.sleep(0.05)
-        assert 0.0 <= tunes["x"] <= 0.5 and tunes["turns"] == 1024
+        assert 0.0 <= tunes["x"] <= 0.5 and 1024 <= tunes["turns"] <= 4096
         notebook.stop(made["id"], reason="done")

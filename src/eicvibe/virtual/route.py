@@ -146,14 +146,9 @@ class RouteRun:
         self._observe = [[b[1] for b in bpms if b[0] == k] for k in range(len(route.segments))]
         self.bpm_names = [b[2] for b in bpms]
         self.bpm_s = [b[3] for b in bpms]
-        charge = delivered.charge if delivered is not None else self.beam.charge
-        # A shot of a delivered beam is a sample of it: all of it where it has fewer particles.
-        sent = (
-            min(self.beam.particles, len(delivered.particles))
-            if delivered is not None
-            else self.beam.particles
-        )
-        self._bpms = VirtualBpms(self.bpm, len(bpms), sent, charge, self.bpm_names)
+        self.sent, self.charge = self.beam.sent(delivered)
+        """The macroparticles and the charge (C) of each shot."""
+        self._bpms = VirtualBpms(self.bpm, len(bpms), self.sent, self.charge, self.bpm_names)
         if bpm_resolution:  # each BPM's electronics' own (ADR 0022)
             self._bpms.resolution = np.array([bpm_resolution.get(b[1], self.bpm.resolution) for b in bpms])
         self.averages = [
@@ -212,6 +207,7 @@ class RouteRun:
             averages=self.averages,
             beam=self.beam.model_dump()
             | {
+                "charge": self.charge,
                 "jitter": self.jitter.model_dump(),
                 "matched": {"to": self._origin, **self._start.model_dump()},
             }

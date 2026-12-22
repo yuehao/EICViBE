@@ -57,10 +57,23 @@ class Matching:
     to: str = ""
 
     def bunch(self, rng: np.random.Generator, beam, centre: np.ndarray | None = None) -> np.ndarray:
-        """A Gaussian bunch of ``beam`` (its emittances and momentum spread), centred exactly."""
+        """A Gaussian bunch of ``beam`` (its emittances and momentum spread) about ``centre``.
+
+        Its momentum and arrival are centred exactly. Transversely its centre is off, as the centre of
+        ``n`` sampled particles is, by an oscillation of sqrt(2/n) of the beam's size in each mode: the
+        betatron motion a tune monitor reads. Centred exactly, the bunch would keep only the synchrotron
+        sidebands of it, which do not cancel. The sample says the phase; the size is always the typical
+        one, so no sample leaves the monitor without a line. One particle is the centroid alone.
+        """
         n = beam.particles
         u = rng.standard_normal((6, n))
-        u = u - u.mean(axis=1, keepdims=True) if n > 1 else np.zeros_like(u)
+        if n > 1:
+            mean = u.mean(axis=1, keepdims=True)
+            u = u - mean
+            for mode in (slice(0, 2), slice(2, 4)):
+                u[mode] += mean[mode] * math.sqrt(2.0 / n) / np.linalg.norm(mean[mode])
+        else:
+            u = np.zeros_like(u)
         centre = self.closed if centre is None else np.asarray(centre, dtype=float)
         if self.longitudinal:
             scale = np.sqrt(np.repeat(self.emittances(beam), 2))

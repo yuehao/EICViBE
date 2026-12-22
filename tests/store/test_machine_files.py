@@ -14,6 +14,7 @@ from eicvibe.store import (
     load_machine,
     name_ids,
     read_settings,
+    source_files,
     update_names,
     write_machine,
     write_settings,
@@ -62,6 +63,20 @@ def test_a_machine_folder_reads_back_exactly(folder):
     assert "  - {name: QF_1, eic: ring-q4, element: QF, id: occ_4}" in ring  # its EIC name beside it
     drifts = [line for line in ring.splitlines() if "element: D}" in line or "element: DL}" in line]
     assert drifts and all("id:" not in line and "eic: ring-dt" in line for line in drifts)  # by name
+
+
+def test_a_machine_folder_can_be_a_git_repository(folder):
+    """Its files are those people edit: not the repository's own, which change with every git command."""
+    before = source_files(folder)
+    for hidden in (".git/HEAD", ".git/objects/ab/cdef", ".gitignore", ".DS_Store", "lattice/.DS_Store"):
+        (folder / hidden).parent.mkdir(parents=True, exist_ok=True)
+        (folder / hidden).write_text("x")
+    (folder / "build").mkdir()
+    (folder / "build" / "lattice.json").write_text("{}")
+    assert source_files(folder) == before and folder / "machine.yaml" in before
+    (folder / "lattice" / "build").mkdir()  # only the folder's own build/ is generated
+    (folder / "lattice" / "build" / "kept.yaml").write_text("a: 1\n")
+    assert source_files(folder) == sorted([*before, folder / "lattice" / "build" / "kept.yaml"])
 
 
 def test_eic_names_follow_the_naming_rules_and_build_keeps_them_current(folder):

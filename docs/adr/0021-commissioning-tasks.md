@@ -32,6 +32,8 @@ On 2026-11-11 the user asked to keep the layout as the machine's and to give eac
      - another task's output (`from: bar-fill`: the beam its latest run handed on where this task's beam starts);
      - a Gaussian matched where it starts (`particles`, emittances, momentum spread, length, charge, seed).
 
+     A delivered beam or another task's output comes at its own charge unless the task gives `charge`, in a ring as along a path, and what the task hands on has its share of it (2026-12-22; a ring had taken 1 nC, a path had ignored a `charge` given). In a ring it comes by the task's `injection`; a ring or ramp task that names one without an injection is refused, where it had quietly started with a Gaussian.
+
      Shot-to-shot `jitter` is none unless given.
    - `injection`: the lines a ring's bunches come down (`path`) and the pulse file whose injection program takes them in. `extraction`: the line the stored bunch goes into (`into`) and the pulse file whose extraction program takes it out. The task uses these programs and no other.
    - `events`: `inject`, `extract`, `ramp` and `kick` (with `x`, `y`), each before the turn it names.

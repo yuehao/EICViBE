@@ -180,13 +180,31 @@ class Schedule:
             values.update(ramp.at(0))
         return (None if momentum is None else float(momentum[0])), values
 
-    def advance(self, turn: int) -> None:
-        """After the turns up to ``turn``: the run's values where the changes are; finished changes done."""
+    def advance(self, turn: int, tracked: bool = True) -> dict[Key, float]:
+        """After the turns up to ``turn``: the run's values where the changes are; finished changes done.
+
+        The answer is the settings due to the run's engine session, at their values before ``turn``. An
+        engine call leaves the session at its last turn's settings. While a change goes on, the next
+        call's ramp takes it from there; one that has finished has no next ramp, so its end is due. With
+        ``tracked`` False (a ring without beam) no engine call was made over these turns, and every
+        setting that moved in them is due. A program's settings are never due: it sets them, and
+        :meth:`end_program` gives them back."""
+        due: dict[Key, float] = {}
         for active in list(self.changes):
-            self.values.update({key: self.value(key, turn) for key in active.start})
-            if active.done(turn):
+            now = {key: self.value(key, turn) for key in active.start}
+            self.values.update(now)
+            finished = active.done(turn)
+            if finished:
                 self.changes.remove(active)
+            if finished or not tracked:
+                due.update(now)
+        over = [f for f in self.pulses if f.last + 1 < turn]
         self.pulses = [f for f in self.pulses if f.last + 1 >= turn]
+        if not tracked:  # no call put these kickers back at their settings after their last pulse
+            due.update({key: self.value(key, turn) for f in over for key in f.keys})
+        for key in self.owned(due):
+            del due[key]
+        return due
 
     def end_program(self) -> frozenset[Key]:
         """The program ends: its settings are the run's again (those changed meanwhile, as changed). The

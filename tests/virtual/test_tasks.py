@@ -11,6 +11,7 @@ pytest.importorskip("xtrack")
 from eicvibe.api.demo import demo_lattice  # noqa: E402
 from eicvibe.domain.lattice import ElementKind  # noqa: E402
 from eicvibe.store import FileError, load_machine, write_machine, write_pulses, write_ramp  # noqa: E402
+from eicvibe.store.beams import DeliveredBeam, write_beam  # noqa: E402
 from eicvibe.store.machine import Setting, write_settings  # noqa: E402
 from eicvibe.store.tasks import read_task, task_names  # noqa: E402
 from eicvibe.virtual import BpmHistory  # noqa: E402
@@ -83,6 +84,22 @@ def test_a_ring_task_injects_extracts_and_hands_its_bunch_on_at_the_turns_it_say
         assert np.array_equal(exported.x.position, kept.x.position, equal_nan=True)
 
 
+def test_a_task_keeps_its_delivered_beams_charge_unless_it_gives_one(toy, tmp_path):
+    bunch = np.random.default_rng(5).standard_normal((12, 6)) * [1e-4, 1e-5, 1e-4, 1e-5, 1e-3, 1e-4]
+    write_beam(toy, DeliveredBeam("inj", bunch, 1.7e-9, 1e9, {"code": "test"}))
+    fill = FILL.replace("beam: {particles: 20,", "beam: {delivered: inj, particles: 20,")
+    for given, charge in (("", 1.7e-9), (" charge: 0.5e-9,", 0.5e-9)):
+        (toy / "tasks" / "fill.yaml").write_text(fill.replace("particles: 20,", f"particles: 20,{given}"))
+        done = run_task(toy, "fill", tmp_path / "runs")
+        # Two bunches of 12 particles (all the delivered beam has), as the ring's BPMs read them ...
+        assert done.history.turn_by_turn(150, 1).x.intensity[0, 0] == pytest.approx(2e9 * charge)
+        # ... and as the task hands them on, to the next one's BPMs.
+        [beam] = done.outputs.values()
+        assert len(beam.particles) > 0 and beam.charge == pytest.approx(charge * len(beam.particles) / 12)
+        shots = run_task(toy, "shots", tmp_path / "runs")
+        assert shots.history.turn_by_turn(0, 1).x.intensity[0, 0] == pytest.approx(beam.charge * 1e9)
+
+
 def test_a_transport_task_starts_with_another_tasks_output(toy, tmp_path):
     runs = tmp_path / "runs"
     with pytest.raises(ValueError, match="task fill has no run with outputs"):
@@ -150,6 +167,7 @@ def test_a_task_says_what_it_lacks(toy):
         ("kind: transport\npath: {branches: [ext]}\n", "gives its path and its shots"),
         ("kind: ring\nring: ring\n", "gives its ring and its turns"),
         ("kind: ring\nring: ring\nturns: 9\nramp: demo\n", "only a ramp task does"),
+        ("kind: ring\nring: ring\nturns: 9\nbeam: {delivered: inj}\n", "comes by its `injection`"),
         (
             "kind: ring\nring: ring\nturns: 9\nevents: [{turn: 3, do: extract}]\n",
             "needs the task's extraction",

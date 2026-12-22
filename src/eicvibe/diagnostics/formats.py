@@ -13,7 +13,9 @@
   fill number and trigger; arrays the BPM names, gains and averaging per plane;
   one row per reading, turn after turn, with s, position (mm), the raw A and B
   signals and a status. Each plane has its own BPM list. Writing an
-  acquisition in this layout lets tools made for these files read it.
+  acquisition in this layout lets tools made for these files read it. The A
+  and B signals are 16-bit whole numbers, so a sum signal in nC is written in
+  counts, with what a count is worth in a parameter of ours, ``sumPerCount``.
 
 ``read_sdds_page`` and ``write_sdds_page`` read and write the first page of any
 SDDS file in its ASCII form, which is what these files use.
@@ -275,7 +277,12 @@ def write_sdds_page(
 
 # -- SDDS turn-by-turn ----------------------------------------------------------------
 
-#: The layout of the SDDS turn-by-turn files, as their headers define it.
+#: EICViBE's own parameter in the files it writes: what a count of the A and B signals together is worth.
+SUM_PER_COUNT = "sumPerCount"
+#: The largest A + B, each a 16-bit whole number.
+FULL_SCALE = 2 * 32767
+
+#: The layout of the SDDS turn-by-turn files, as their headers define it, and :data:`SUM_PER_COUNT`.
 SDDS_DEFINITIONS: list[tuple[str, dict[str, str]]] = [
     ("parameter", {"name": "datatype", "type": "long"}),
     ("parameter", {"name": "timestamp", "type": "long"}),
@@ -298,6 +305,14 @@ SDDS_DEFINITIONS: list[tuple[str, dict[str, str]]] = [
     ("parameter", {"name": "nTurnsX", "type": "long"}),
     ("parameter", {"name": "nBpmsY", "type": "long"}),
     ("parameter", {"name": "nTurnsY", "type": "long"}),
+    (
+        "parameter",
+        {
+            "name": SUM_PER_COUNT,
+            "description": "Sum signal per count of A + B (nC from a virtual ring)",
+            "type": "double",
+        },
+    ),
     *[
         ("array", {"name": f"{name}{plane}", **({"units": unit} if unit else {}), "type": kind})
         for plane in "XY"
@@ -341,7 +356,7 @@ def _sdds_plane(data: dict[str, Any], plane: str) -> PlaneData:
         return np.asarray(c[f"{name}{plane}"][:used], dtype=dtype).reshape(turns, n).T
 
     # Positions are kept as read: what the status bits mean is the analysis's call.
-    raw = matrix("araw") + matrix("braw")
+    raw = (matrix("araw") + matrix("braw")) * p.get(SUM_PER_COUNT, 1.0)
     return PlaneData(
         tuple(a[f"swName{plane}"]), matrix("s")[:, 0], matrix("position"), raw, matrix("status", int)
     )
@@ -371,12 +386,30 @@ def read_sdds(path: str | Path) -> TurnByTurn:
             k: p[k]
             for k in ("rhicfillnum", "comment", "trigev", "trigevline", "bucket", "filename", "machine")
             if k in p
-        },
+        }
+        | {SUM_PER_COUNT: p.get(SUM_PER_COUNT, 1.0)},
     )
 
 
+def _sum_per_count(tbt: TurnByTurn) -> float:
+    """What a count of A + B is worth in a file of ``tbt``. The layout has whole counts of 16 bits, and a
+    virtual ring's sum signal is a few nC: its largest reading is full scale. An acquisition read from
+    such a file has its own counts, and keeps them while they hold its sum signal."""
+    signals = [np.nan_to_num(d.intensity) for d in (tbt.x, tbt.y) if d.intensity is not None]
+    peak = max((float(np.abs(s).max()) for s in signals if np.size(s)), default=0.0)
+    own = float(tbt.metadata.get(SUM_PER_COUNT) or 0.0)
+    if own > 0 and all(np.allclose(np.round(s / own) * own, s, rtol=1e-9, atol=0) for s in signals):
+        if peak / own <= FULL_SCALE:
+            return own
+    return peak / FULL_SCALE if peak > 0 else 1.0
+
+
 def write_sdds(tbt: TurnByTurn, path: str | Path) -> None:
-    """A turn-by-turn acquisition in the SDDS turn-by-turn layout, so tools made for those files read it."""
+    """A turn-by-turn acquisition in the SDDS turn-by-turn layout, so tools made for those files read it.
+
+    Its sum signal is split evenly into the A and B signals, in whole counts as the layout has them, with
+    what a count is worth in the parameter ``sumPerCount``, which :func:`read_sdds` multiplies by."""
+    per_count = _sum_per_count(tbt)
     stamp = tbt.time.timestamp() if tbt.time else 0.0
     meta = tbt.metadata
     parameters: dict[str, Any] = {
@@ -397,6 +430,7 @@ def write_sdds(tbt: TurnByTurn, path: str | Path) -> None:
         "fasttime": 0,
         "timebegin": int(stamp),
         "timeend": int(stamp),
+        SUM_PER_COUNT: per_count,
     }
     arrays: dict[str, Any] = {}
     columns: dict[str, Any] = {}
@@ -410,16 +444,15 @@ def write_sdds(tbt: TurnByTurn, path: str | Path) -> None:
         status = data.status if data.status is not None else np.where(np.isnan(data.position), NO_BEAM, VALID)
         position = np.nan_to_num(data.position, nan=0.0)
         intensity = data.intensity if data.intensity is not None else np.zeros_like(position)
-        half = np.clip(
-            np.round(np.nan_to_num(intensity) / 2), -32768, 32767
-        )  # the sum signal split into A and B
-
+        counts = np.round(np.nan_to_num(intensity) / per_count)
+        b = np.floor(counts / 2)  # the sum signal split into A and B: an odd count's last one is A's
+        a = counts - b
         s = np.repeat(np.asarray(data.s)[:, None], turns, axis=1)
         for name, matrix in (
             ("s", s),
             ("position", position),
-            ("araw", half),
-            ("braw", half),
+            ("araw", a),
+            ("braw", b),
             ("status", status),
         ):
             columns[f"{name}{plane}"] = _turn_after_turn(matrix, rows)

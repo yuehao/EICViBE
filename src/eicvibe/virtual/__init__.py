@@ -4,7 +4,7 @@ from .errors import BpmModel, ErrorSpec, MachineErrors, MagnetErrors, Ripple, Se
 from .history import BpmHistory, RunInfo
 from .matching import Matching, one_turn_matrix, ring_matching, twiss_bunch
 from .pulses import Firing, fire
-from .ring import Beam, RingRun, default_engine, ring_bpms, run_ring
+from .ring import Beam, RingRun, default_engine, ring_bpms, run_ring, synchrotron_tune
 from .route import RouteRun, route_bpms
 from .transfer import Injector, Jitter, RingTransfer, inside, pass_through
 
@@ -35,5 +35,6 @@ __all__ = [
     "ring_bpms",
     "route_bpms",
     "run_ring",
+    "synchrotron_tune",
     "twiss_bunch",
 ]

@@ -47,22 +47,30 @@ def tune_of(signal: np.ndarray, low: float = 0.0) -> float:
     return float(k / n)
 
 
-def averaged_tune(signals: np.ndarray, low: float = 0.0) -> float:
-    """The fractional tune of many pickups' readings ``[pickup, turn]`` together: the strongest line
-    of their power spectra summed, as a tune monitor averages to see a weak signal over noise and
-    sidebands. Otherwise as :func:`tune_of`."""
+def pickups_spectrum(signals: np.ndarray) -> np.ndarray:
+    """The spectrum of many pickups' readings ``[pickup, turn]`` together, magnitudes: the root of their
+    Hann-windowed power spectra summed, each without its straight-line trend, as a tune monitor adds them
+    to see a weak signal over noise and sidebands. The motion may be however small; 0 where nothing moves."""
     rows = [v for row in np.asarray(signals, dtype=float) if (v := _prepared(row)) is not None]
-    if not rows:
+    size = max((float(np.abs(v).max()) for v in rows), default=0.0)
+    if size == 0.0:  # nothing moves
+        return np.zeros(np.shape(signals)[-1] // 2 + 1)
+    window = np.hanning(len(rows[0]))  # the squares are of motion near 1: 1e-170's would vanish
+    return size * np.sqrt(np.sum([np.abs(np.fft.rfft(v / size * window)) ** 2 for v in rows], axis=0))
+
+
+def strongest_line(spectrum: np.ndarray, turns: int, low: float = 0.0) -> float:
+    """The frequency of the strongest line of a spectrum (magnitudes) of ``turns`` turns, those below
+    ``low`` ignored, refined between bins as :func:`tune_of` does; NaN where there is none."""
+    lines = np.array(spectrum, dtype=float)
+    lines[: max(1, int(np.ceil(low * turns)))] = 0.0
+    k = int(np.argmax(lines))
+    if not lines[k] > 0.0:
         return float("nan")
-    n = len(rows[0])
-    window = np.hanning(n)
-    power = np.sum([np.abs(np.fft.rfft(v * window)) ** 2 for v in rows], axis=0)
-    power[: max(1, int(np.ceil(low * n)))] = 0.0
-    k = int(np.argmax(power))
-    if 0 < k < len(power) - 1:
-        a, b, c = 0.5 * np.log(power[k - 1 : k + 2] + 1e-300)  # log magnitude, as tune_of fits
+    if 0 < k < len(lines) - 1:
+        a, b, c = np.log(lines[k - 1 : k + 2] / lines[k] + 1e-300)
         k += 0.5 * (a - c) / (a - 2 * b + c)
-    return float(k / n)
+    return float(k / turns)
 
 
 def tunes(plane: PlaneData, low: float = 0.0) -> np.ndarray:

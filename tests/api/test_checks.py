@@ -27,7 +27,7 @@ def checked(tmp_path_factory):
         folder / "runs" / "kicked",
         engine="xsuite",
         fidelity=Fidelity.FAST,
-        beam=Beam(particles=50),
+        beam=Beam(particles=50, emittance_y=1e-12),  # flat: its own vertical motion is under the BPMs' noise
         bpm=BpmModel(resolution=0.001, gain_rms=0.0),
         values=values,
         turns=2048,

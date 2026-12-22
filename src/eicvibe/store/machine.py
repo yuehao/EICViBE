@@ -386,11 +386,14 @@ def read_settings(folder: Path, name: str, lattice: Lattice) -> list[Setting]:
 
 
 def source_files(folder: Path) -> list[Path]:
-    """Every file people edit in a machine folder (not build/), in a stable order."""
+    """Every file people edit in a machine folder, in a stable order: not build/, nor what is hidden (a git
+    repository's own files, .gitignore, .DS_Store)."""
     folder = Path(folder)
-    return sorted(
-        p for p in folder.rglob("*") if p.is_file() and BUILD_DIR not in p.relative_to(folder).parts[:1]
-    )
+    found = []
+    for directory, inside, names in folder.walk():
+        inside[:] = [d for d in inside if not d.startswith(".") and (directory != folder or d != BUILD_DIR)]
+        found += [directory / n for n in names if not n.startswith(".")]
+    return sorted(p for p in found if p.is_file())
 
 
 def check_machine(folder: Path) -> list[str]:

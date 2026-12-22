@@ -33,6 +33,7 @@ import queue
 import threading
 import time
 import warnings
+from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from concurrent.futures.process import BrokenProcessPool
 from datetime import UTC, datetime
@@ -42,9 +43,9 @@ from typing import Any
 import numpy as np
 from pydantic import Field
 
-from eicvibe.diagnostics.analysis import averaged_tune
+from eicvibe.diagnostics.analysis import pickups_spectrum, strongest_line
 from eicvibe.diagnostics.bpm import NO_BEAM
-from eicvibe.domain.lattice import ElementKind, Lattice, Route
+from eicvibe.domain.lattice import ElementKind, Lattice, Route, rf_voltage
 from eicvibe.domain.lattice._base import DomainModel
 from eicvibe.domain.machine import MachineRegistry
 from eicvibe.domain.machine.power import design_value
@@ -53,7 +54,7 @@ from eicvibe.domain.machine.ramps import RampProfile, RampTiming, ramp_cavities,
 from eicvibe.engines import engine as find_engine
 from eicvibe.engines.adapter import rereferenced
 from eicvibe.engines.contracts import Effect, Fidelity, OpticsRequest, Options, OrbitRequest, Support
-from eicvibe.engines.convert import C_LIGHT, ZERO_PHASE, reference, rf_phase
+from eicvibe.engines.convert import C_LIGHT, ZERO_PHASE, reference, rf_frequency, rf_phase
 from eicvibe.engines.model import effective
 from eicvibe.engines.remote import EngineHost
 from eicvibe.engines.worker import EngineWorker, RemoteSession
@@ -65,6 +66,9 @@ from .matching import Matching, ring_matching
 from .pulses import Firing, fire
 from .schedule import Program, Schedule
 from .transfer import Injector, Jitter, RingTransfer
+
+CHARGE = 1e-9
+"""A bunch's charge (C) where neither its :class:`Beam` nor a delivered beam gives one."""
 
 
 class Beam(DomainModel):
@@ -82,8 +86,22 @@ class Beam(DomainModel):
     sigma_zeta: float = Field(
         5e-3, ge=0, description="Bunch length, m: where nothing matches it (a single pass, a ring without RF)"
     )
-    charge: float = Field(1e-9, gt=0, description="Bunch charge, C; the BPMs' intensity is in nC")
+    charge: float | None = Field(
+        None,
+        gt=0,
+        description="Bunch charge, C (the BPMs' intensity is in nC); None: the delivered beam's, where the "
+        "bunches are samples of one, else 1 nC",
+    )
     seed: int = 1
+
+    def sent(self, delivered: DeliveredBeam | None) -> tuple[int, float]:
+        """The macroparticles and the charge (C) of each bunch: this beam's, or, where the bunches are
+        samples of a ``delivered`` one, at most all of its particles, at its charge unless this beam
+        gives another."""
+        if delivered is None:
+            return self.particles, CHARGE if self.charge is None else self.charge
+        charge = delivered.charge if self.charge is None else self.charge
+        return min(self.particles, len(delivered.particles)), charge
 
 
 def default_engine() -> str:
@@ -145,6 +163,35 @@ def rf_warnings(
                 f"(eta = {eta:.3g}); a stored beam needs {wanted:.0f} degrees{lag}"
             )
     return out
+
+
+def synchrotron_tune(
+    lattice: Lattice,
+    branch: str,
+    momentum_compaction: float,
+    values: Mapping[tuple[str, str], float],
+    pc: float | None = None,
+) -> float:
+    """The tune of small synchrotron oscillations with these settings, at the reference momentum ``pc``
+    (eV; the design's by default): Qs^2 = -eta q h V cos(phase) / (2 pi beta^2 E), its cavities summed,
+    phases as in :func:`rf_warnings`. 0 where the RF holds no bunch. The synchronous phase is the
+    settings': energy lost to radiation shifts it and lowers Qs a little."""
+    particle = reference("virtual ring", lattice, branch)
+    pc = particle["pc"] if pc is None else pc
+    energy = math.hypot(pc, particle["mass"])
+    beta = pc / energy
+    eta = momentum_compaction - (particle["mass"] / energy) ** 2
+    layout = lattice.layout(branch)
+    revolution = particle["beta0"] * C_LIGHT / layout.length  # what a harmonic number is converted with
+    focusing = 0.0
+    for placed in layout.placements:
+        if placed.kind is not ElementKind.RFCAVITY:
+            continue
+        rf = effective(placed, values).get("RFP", {})
+        harmonic = rf_frequency("virtual ring", placed.name, rf, revolution) / revolution
+        focusing -= harmonic * rf_voltage(rf, placed.length) * math.cos(rf_phase("ring", placed.name, rf))
+    squared = eta * abs(particle["charge"]) * focusing / (2 * math.pi * beta**2 * energy)
+    return math.sqrt(max(squared, 0.0))
 
 
 class RingRun:
@@ -287,13 +334,11 @@ class RingRun:
         self.extracted: list[tuple[int, np.ndarray]] = []
         """Each extracted bunch: the turn it left on, and its particles where the line starts (before the
         patch it starts with), of those that cleared the knife: a beam a run along the line starts with."""
-        # An injected bunch of a delivered beam is a sample of it: all of it where it has fewer particles.
-        sent = (
-            min(self.beam.particles, len(delivered.particles))
-            if delivered is not None
-            else self.beam.particles
-        )
-        self._bpms = VirtualBpms(self.bpm, len(bpms), sent, self.beam.charge)
+        # Only bunches that come down the lines are the delivered beam's; others are matched Gaussians.
+        injected = pulses is not None and pulses.injection is not None
+        self.sent, self.charge = self.beam.sent(delivered if injected else None)
+        """The macroparticles and the charge (C) of each bunch injected."""
+        self._bpms = VirtualBpms(self.bpm, len(bpms), self.sent, self.charge)
         if bpm_resolution:  # each BPM's electronics' own (ADR 0022)
             self._bpms.resolution = np.array([bpm_resolution.get(b[0], self.bpm.resolution) for b in bpms])
         self.averages = [
@@ -317,13 +362,17 @@ class RingRun:
         """What the run found wrong: RF that holds no bunch (checked at the start and when RF changes)."""
         self._compaction: float | None = None
         self.tune_turns = 1024
-        """Turns the tune monitor's spectrum takes."""
+        """Turns each of the tune monitor's spectra takes."""
+        self.tune_spectra = 7
+        """Spectra its reading averages at most, each half over the one before: 4096 turns."""
         self.tunes: dict[str, Any] | None = None
         """The tune monitor's reading, once it has ``tune_turns`` turns of beam: fractional tunes (between
-        0 and 0.5, as one pickup cannot tell q from 1 - q), the turn, and whether settings were still
-        ramping in those turns."""
+        0 and 0.5, as one pickup cannot tell q from 1 - q), the turn, the turns it took (more spectra
+        averaged as they come, :attr:`whole_tune_turns` at most), and whether settings were still ramping
+        in those turns. None too where the beam does not move at all in a plane."""
         self._centroids = np.zeros((2, 0, 0))
-        self._synchrotron = 0.0
+        self._spectra: deque[list[np.ndarray]] = deque(maxlen=self.tune_spectra)
+        self._spectra_settled = False
         self._changed = -(10**9)
         self._lines: dict[str, RemoteSession] = {}
         """Sessions of the lines the pulses' route brings the beam down and takes it on in."""
@@ -370,7 +419,9 @@ class RingRun:
             bpms=self.bpm_names,
             occurrences=list(self.observe),
             s=self.bpm_s,
-            beam=self.beam.model_dump() | {"matched": matching.summary(self.beam)} | injected,
+            beam=self.beam.model_dump()
+            | {"charge": self.charge, "matched": matching.summary(self.beam)}
+            | injected,
             resolution=self.bpm.resolution,
             orbit_resolution=self.bpm.orbit_resolution,
             retention_bytes=self.retention_bytes,
@@ -436,7 +487,12 @@ class RingRun:
         self._injector = Injector(self.beam, self.jitter, start, pool)
         injected = {"route": self._transfer.route.name, "jitter": self.jitter.model_dump()}
         if self.delivered is not None:
-            injected["delivered"] = {"branch": self.delivered.branch, "source": self.delivered.source}
+            injected["delivered"] = {
+                "branch": self.delivered.branch,
+                "charge": self.delivered.charge,
+                "particles": len(self.delivered.particles),
+                "source": self.delivered.source,
+            }
         else:
             injected["matched"] = {"to": origin, **start.model_dump()}
         return {"injected": injected}
@@ -881,8 +937,6 @@ class RingRun:
         matching = matching or self._matching()
         self._coordinates = matching.bunch(self._bunches, self.beam)
         self._pc = self._design[0]
-        qs = abs(matching.tunes[2]) % 1.0 if len(matching.tunes) > 2 else 0.0
-        self._synchrotron = min(qs, 1.0 - qs)  # the tune of the line a spectrum shows
         self._centroids = np.zeros((2, 0, 0))  # a new bunch: the tune monitor starts again
         self._writer.event(
             self._turn,
@@ -1004,7 +1058,8 @@ class RingRun:
             self._centroids, self.tunes = np.zeros((2, 0, 0)), None
             self._turn += turns
             self._clock = float(times[-1])
-            self._schedule.advance(self._turn)
+            # The engine tracked nothing: it is told where the settings are, for the next bunch.
+            self._put(self._schedule.advance(self._turn, tracked=False))
             if self._cycle is not None:
                 self._after_ramp_chunk(first)
             self._save_captures()
@@ -1025,10 +1080,7 @@ class RingRun:
                 momentum=momentum,
             )
         except BrokenProcessPool:  # the engine's worker died: start another and go on from the same beam
-            self._session = self._worker.open_session(
-                self.lattice, self.branch, self.options, self._engine_values()
-            )
-            self._writer.event(first, "engine restarted")
+            self._reopen()
             return
         x, y, intensity, status = self._bpms.read(track.x, track.y, track.count)
         slow = self._bpms.systematic(track.x, track.y, track.count)  # the closed-orbit acquisition's
@@ -1055,12 +1107,28 @@ class RingRun:
         self._pc = float(momentum[-1]) if momentum is not None else self._design[0]
         self._turn += turns
         self._clock = float(times[-1])
-        self._schedule.advance(self._turn)
+        self._put(self._schedule.advance(self._turn))
         if lost:
             self._writer.event(self._turn, "loss", particles=lost, remaining=len(self._coordinates))
         if self._cycle is not None:
             self._after_ramp_chunk(first)
         self._save_captures()
+
+    def _put(self, values: Mapping[tuple[str, str], float]) -> None:
+        """Settings into the ring's engine session, outside an engine call."""
+        if not values:
+            return
+        try:
+            self._session.update(self._engine_values(values))
+        except BrokenProcessPool:  # as while tracking: another worker, at the run's values (these with them)
+            self._reopen()
+
+    def _reopen(self) -> None:
+        """The engine's worker died: the ring's session in another one, at the run's values."""
+        self._session = self._worker.open_session(
+            self.lattice, self.branch, self.options, self._engine_values()
+        )
+        self._writer.event(self._turn, "engine restarted")
 
     def _event_turn(self, firing: Firing) -> None:
         """The turn a pulsed injection or extraction happens on, tracked in parts (``transfer.py``) with
@@ -1096,10 +1164,12 @@ class RingRun:
         self._coordinates = done.particles
         self._turn += 1
         self._clock = float(times[-1])
-        self._schedule.advance(self._turn)
+        due = self._schedule.advance(self._turn)
         # The kickers at their own settings again: a call's ramps set any pulse still to come, and a ring
         # left without beam tracks nothing to set them.
-        self._session.update(self._engine_values({key: self._value(key, self._turn) for key in firing.keys}))
+        self._session.update(
+            self._engine_values(due | {key: self._value(key, self._turn) for key in firing.keys})
+        )
         if firing.which == "injection":
             joined = len(arriving)
             self._writer.event(turn, "inject", particles=joined, **detail)
@@ -1133,26 +1203,66 @@ class RingRun:
             )
         self._save_captures()
 
+    @property
+    def whole_tune_turns(self) -> int:
+        """The turns a whole reading of the tune monitor takes: all of its spectra averaged."""
+        return self.tune_turns * (self.tune_spectra + 1) // 2
+
     def _tune_monitor(self, x: np.ndarray, y: np.ndarray, end: int) -> None:
         """The tune monitor: the spectrum of the beam's own centroid motion, as a BBQ reads it.
 
         A bunch of finitely many particles moves as a whole a little (the sum of its particles'
-        oscillations does not cancel), so a sensitive pickup sees the betatron tunes without a
-        kick. The centroid at every BPM over the last :attr:`tune_turns` turns, their power spectra
-        summed (a Hann window, the peak refined between bins), gives the reading; lines below 1.5
-        synchrotron tunes are ignored, as the monitor's window does.
+        oscillations does not cancel, :meth:`Matching.bunch`), so a sensitive pickup sees the betatron
+        tunes without a kick. Every half :attr:`tune_turns` it takes the spectrum of the centroid at
+        every BPM together over the last ``tune_turns``; the strongest line of the last
+        :attr:`tune_spectra` averaged (since the settings came to rest) is the reading, refined between
+        bins. One spectrum alone can be 2e-3 off where quantum excitation happens to cancel the bunch's
+        oscillation. Lines below 1.5 synchrotron tunes, at the RF and the energy of these turns, are
+        ignored, as the monitor's window does: an accumulator's bunches, injected off momentum, move
+        most at Qs.
         """
         block = np.stack([x, y])
-        if self._centroids.shape[1] != block.shape[1]:
+        if self._centroids.shape[1] != block.shape[1]:  # a new bunch
             self._centroids = block
+            self._spectra.clear()
         else:
-            self._centroids = np.concatenate([self._centroids, block], axis=2)[:, :, -self.tune_turns :]
-        if self._centroids.shape[2] < self.tune_turns:
+            self._centroids = np.concatenate([self._centroids, block], axis=2)
+        turns, read = self.tune_turns, False
+        while (kept := self._centroids.shape[2]) >= turns:
+            first = end - kept
+            settled = first >= self._changed + self.ramp_turns
+            if not settled or not self._spectra_settled:
+                self._spectra.clear()  # those of other tunes
+            self._spectra_settled = settled
+            self._spectra.append([pickups_spectrum(plane[:, :turns]) for plane in self._centroids])
+            self._centroids = self._centroids[:, :, turns // 2 :]
+            read = True
+        if not read:
             return
-        low = 1.5 * self._synchrotron
-        reading = {plane: averaged_tune(self._centroids[k], low) for k, plane in enumerate(("x", "y"))}
-        settled = end - self.tune_turns >= self._changed + self.ramp_turns
-        self.tunes = reading | {"turn": end, "turns": self.tune_turns, "settled": bool(settled)}
+        low = 1.5 * self._synchrotron_tune()
+        reading = {
+            plane: strongest_line(np.mean([s[k] for s in self._spectra], axis=0), turns, low)
+            for k, plane in enumerate(("x", "y"))
+        }
+        if not all(map(math.isfinite, reading.values())):
+            self.tunes = None
+            return
+        self.tunes = reading | {
+            "turn": first + turns,
+            "turns": turns * (len(self._spectra) + 1) // 2,
+            "settled": bool(settled),
+        }
+
+    def _synchrotron_tune(self) -> float:
+        """The ring's synchrotron tune now: its RF as set, or as a ramp's program has it, at the beam's
+        energy; 0 without synchrotron motion."""
+        if self._compaction is None:
+            return 0.0
+        values, program = self.values, self._schedule.program
+        if program is not None:
+            _, now = program.values(np.array([self._turn]))
+            values = values | {key: float(v[0]) for key, v in now.items()}
+        return synchrotron_tune(self.lattice, self.branch, self._compaction, values, self._pc)
 
 
 def _matched(session, options: Options, where: str) -> Matching:

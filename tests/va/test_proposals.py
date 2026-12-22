@@ -34,11 +34,8 @@ def server(tmp_path_factory):
         token = ann.post(f"{VA}/me/tokens", json={"label": "opencode", "kind": "agent"}).json()["token"]
         agent = TestClient(app, headers={"Authorization": f"Bearer {token}"})
         body = {"name": "Ring", "kind": "ring", "target": "ring", "engine": "xsuite", "fidelity": "fast"}
-        # 500 particles: the demo ring's electrons radiate (ADR 0013), and with 50 its tune monitor read
-        # a synchrotron sideband for the tune about half the time (ADR 0023, found on the way).
-        machine = admin.post(
-            f"{VA}/machines", json=body | {"particles": 500, "rate": 20000, "ramp_turns": 256}
-        )
+        # The default 50 particles, whose tunes the tune monitor reads too (ADR 0023, found on the way).
+        machine = admin.post(f"{VA}/machines", json=body | {"rate": 20000, "ramp_turns": 256})
         ring = machine.json()["id"]
         admin.post(f"{VA}/machines/{ring}/start", json={"reason": "for the tests"})
         wait(lambda: client.get(f"{VA}/machines/{ring}/tunes").status_code == 200, "a tune reading")
@@ -152,8 +149,13 @@ def test_the_operations_and_their_parameters_come_from_the_catalog(server):
 def test_a_tune_move_is_verified_by_the_tune_monitor(server):
     s = server
     ring, ann = s["ring"], s["ann"]
-    reading = s["client"].get(f"{VA}/machines/{ring}/tunes").json()
-    assert 0 < reading["x"] < 0.5 and reading["turns"] == 1024
+
+    def whole():  # all of its spectra averaged
+        reading = s["client"].get(f"{VA}/machines/{ring}/tunes").json()
+        return reading if reading["turns"] == 4096 else None
+
+    reading = wait(whole, "a whole tune reading")
+    assert (reading["x"], reading["y"]) == pytest.approx((0.2150, 0.3139), abs=5e-4)  # not a sideband
     move = ann.post(
         f"{VA}/machines/{ring}/proposals", json={"operation": "tune_move", "dqx": 0.01, "dqy": 0.005}
     )
@@ -163,6 +165,7 @@ def test_a_tune_move_is_verified_by_the_tune_monitor(server):
     check = verified(ann, body["id"])["verification"]
     assert check["ok"], check
     assert check["planes"]["x"]["measured_change"] == pytest.approx(0.01, abs=5e-4)
+    assert check["planes"]["y"]["measured_change"] == pytest.approx(0.005, abs=5e-4)
 
 
 def test_an_agent_applies_in_its_own_sandbox_and_proposals_can_be_discarded(server):

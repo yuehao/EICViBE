@@ -22,7 +22,15 @@ from eicvibe.domain.machine import (  # noqa: E402
 )
 from eicvibe.engines import engine  # noqa: E402
 from eicvibe.engines.contracts import Effect, Fidelity, OpticsRequest, Options  # noqa: E402
-from eicvibe.virtual import Beam, BpmHistory, BpmModel, RingRun, ring_bpms  # noqa: E402
+from eicvibe.virtual import (  # noqa: E402
+    Beam,
+    BpmHistory,
+    BpmModel,
+    RingRun,
+    one_turn_matrix,
+    ring_bpms,
+    synchrotron_tune,
+)
 
 
 @pytest.fixture(scope="module")
@@ -53,6 +61,93 @@ def run(demo, folder, **options) -> RingRun:
     } | options
     options.setdefault("values", stable)
     return RingRun(lattice, "ring", folder, registry=registry, **options)
+
+
+@pytest.mark.parametrize("seed", [1, 2, 3])
+def test_the_tune_monitor_reads_the_betatron_tunes_of_a_bunch_of_few_particles(demo, tmp_path, seed):
+    """Of 50 particles, radiating, unkicked: not a synchrotron sideband, 0.012 beside the tune, which was the
+    strongest vertical line of a bunch centred exactly in most readings (ADR 0023)."""
+    lattice, _, stable = demo
+    optics = (
+        engine("xsuite")
+        .open(lattice, "ring", Options(fidelity=Fidelity.FAST), stable)
+        .optics(OpticsRequest(options=Options(fidelity=Fidelity.FAST)))
+    )
+    ring = run(demo, tmp_path / "run", beam=Beam(particles=50, seed=seed), turns=5120, chunk=1024)
+    read = []
+    monitor = ring._tune_monitor
+
+    def watch(*args) -> None:
+        monitor(*args)
+        read.append(ring.tunes)
+
+    ring._tune_monitor = watch
+    with ring:
+        ring.wait()
+    read = [r for r in read if r is not None]
+    assert ring.error is None and read[0]["turns"] < 4096 == read[-1]["turns"] == ring.whole_tune_turns
+    qx, qy = fractional(optics.tune_x), fractional(optics.tune_y)
+    assert [r["y"] for r in read] == pytest.approx([qy] * len(read), abs=3e-4)
+    # Horizontally quantum excitation shakes the bunch too: a spectrum alone may be 2e-3 off.
+    assert [r["x"] for r in read] == pytest.approx([qx] * len(read), abs=4e-3)
+    assert read[-1]["x"] == pytest.approx(qx, abs=5e-4)
+
+
+def test_the_tune_monitor_leaves_out_the_synchrotron_motion_at_the_rf_of_the_moment(demo, tmp_path):
+    lattice, _, stable = demo
+    options = Options(fidelity=Fidelity.FAST, effects=frozenset({Effect.LONGITUDINAL}))
+    session = engine("xsuite").open(lattice, "ring", options, stable)
+    M = one_turn_matrix(session, np.zeros(6), options)
+    qs = math.acos((M[4, 4] + M[5, 5]) / 2) / (2 * math.pi)
+    ring = run(demo, tmp_path / "run")  # not started: its monitor is given the motion
+    ring._compaction = session.optics(
+        OpticsRequest(options=Options(fidelity=Fidelity.FAST))
+    ).momentum_compaction
+    ring.values.update(stable)
+    assert ring._synchrotron_tune() == pytest.approx(qs, rel=0.02)
+    [(cavity, _)] = stable
+    volts = {(cavity, "RFP.voltage"): 4 * 0.5e6}
+    assert synchrotron_tune(lattice, "ring", ring._compaction, stable | volts) == pytest.approx(
+        2 * ring._synchrotron_tune()
+    )
+    assert synchrotron_tune(lattice, "ring", ring._compaction, {(cavity, "RFP.phase"): -math.pi / 2}) == 0.0
+    # An accumulator's bunches, injected off momentum, move most at Qs: a line stronger than the tune's.
+    turns = np.arange(ring.tune_turns)
+    for setting, slow in (({}, qs), (volts, 2 * qs)):
+        ring.values.update(setting)
+        motion = [np.cos(2 * np.pi * (q * turns + 0.1 * k)) for k in range(3) for q in (0.21, slow)]
+        signal = np.array([motion[2 * k] + 5 * motion[2 * k + 1] for k in range(3)])
+        ring._centroids = np.zeros((2, 0, 0))  # a new bunch
+        ring._tune_monitor(signal, signal, ring.tune_turns)
+        assert ring.tunes["x"] == pytest.approx(0.21, abs=1e-4)
+    still = np.zeros_like(signal)
+    ring._centroids = np.zeros((2, 0, 0))
+    ring._tune_monitor(signal, still, ring.tune_turns)
+    assert ring.tunes is None  # nothing moves vertically: no reading, not a tune of 0
+
+
+def test_the_tune_monitor_averages_the_spectra_since_the_settings_came_to_rest(demo, tmp_path):
+    ring = run(demo, tmp_path / "run", ramp_turns=512)  # not started: its monitor is given the motion
+    n = np.arange(12288)
+    phase = np.cumsum(np.where(n < 6144, 0.21, 0.25))  # the settings change at turn 6144, a new tune
+    signal = np.array([np.cos(2 * np.pi * phase + k) for k in range(3)])
+    seen = []
+    for first in range(0, len(n), 300):  # engine calls of any length
+        if first >= 6144 > ring._changed:
+            ring._changed = 6144
+        block = signal[:, first : first + 300]
+        ring._tune_monitor(block, block, first + block.shape[1])
+        if ring.tunes and (not seen or ring.tunes["turn"] != seen[-1]["turn"]):
+            seen.append(ring.tunes)
+    assert [r["turns"] for r in seen[:9]] == [1024, 1536, 2048, 2560, 3072, 3584, 4096, 4096, 4096]
+    assert seen[0]["turn"] == 1024 and seen[1]["turn"] == 1536
+    after = [r for r in seen if r["turn"] > 6144]
+    ramping = [r for r in after if r["turn"] - 1024 < 6144 + 512]
+    assert ramping and all(not r["settled"] and r["turns"] == 1024 for r in ramping)
+    rest = after[len(ramping) :]
+    assert [r["turns"] for r in rest][:3] == [1024, 1536, 2048] and rest[-1]["turns"] == 4096
+    assert all(r["settled"] and r["turn"] - r["turns"] >= 6144 + 512 for r in rest)
+    assert [r["x"] for r in rest] == pytest.approx([0.25] * len(rest), abs=1e-4)  # nothing of the old tune
 
 
 def test_a_ring_run_records_every_turn_as_bpms_read_it(demo, tmp_path):
@@ -164,6 +259,77 @@ def test_settings_ramp_in_so_the_orbit_moves_without_ringing(demo, tmp_path):
     # One centroid on the closed orbit: after steps it rings about the new orbit by as much as that
     # moved; after the ramps, by a few thousandths of it (a 1024-turn ramp leaves a ten-thousandth).
     assert ringing[0] > 0.5 and ringing[256] < 0.01
+
+
+@pytest.mark.parametrize(
+    "name",
+    [
+        "xsuite",
+        pytest.param(
+            "trackpad",
+            marks=pytest.mark.skipif(find_spec("juliacall") is None, reason="juliacall is not installed"),
+        ),
+    ],
+)
+def test_a_setting_changed_without_beam_is_there_for_the_next_bunch(demo, tmp_path, name):
+    lattice, _, stable = demo
+    corrector = next(p.id for p in lattice.layout("ring").placements if p.kind is ElementKind.KICKER)
+    key = (corrector, "MagneticMultipoleP.Kn0L")
+    common = {
+        "engine": name,
+        "fidelity": Fidelity.STANDARD,
+        "bpm": BpmModel(resolution=0.0),
+        "beam": Beam(particles=1),  # matched: on the closed orbit of the settings the engine has
+        "effects": frozenset({Effect.LONGITUDINAL}),
+    }
+
+    def orbit(folder, last: int) -> np.ndarray:
+        return BpmHistory.open(folder).turn_by_turn(last - 64, 64).x.position.mean(axis=1)
+
+    with run(demo, tmp_path / "from-the-start", values=stable | {key: 2e-4}, turns=256, **common) as ring:
+        ring.wait()
+    wanted = orbit(tmp_path / "from-the-start", 256)
+    with run(demo, tmp_path / "before", turns=256, **common) as ring:
+        ring.wait()
+    moved = np.abs(wanted - orbit(tmp_path / "before", 256)).max()
+    assert moved > 0.1  # mm
+
+    ring = run(demo, tmp_path / "dark", ramp_turns=256, turns=None, **common)
+    ring.kick(x=0.5)  # the beam is lost
+    with ring:
+        ring.wait(256)
+        ring.update({key: 2e-4})  # an operator puts right what lost it, and injects again
+        ring.wait(ring.turn + 1024)
+        ring.inject()
+        ring.wait(ring.turn + 512)
+    assert ring.error is None and ring.values[key] == 2e-4
+    history = BpmHistory.open(tmp_path / "dark")
+    [_, again] = [e["turn"] for e in history.events() if e["kind"] == "inject"]
+    [changed] = [e["turn"] for e in history.events() if e["kind"] == "settings"]
+    assert (history.turn_by_turn(changed, again - changed).x.status == NO_BEAM).all()
+    assert orbit(tmp_path / "dark", ring.turn) == pytest.approx(wanted, abs=1e-3 * moved)
+
+
+def test_a_change_that_ends_with_an_engine_call_gets_all_the_way(demo, tmp_path):
+    lattice, _, stable = demo
+    corrector = next(p.id for p in lattice.layout("ring").placements if p.kind is ElementKind.KICKER)
+    key = (corrector, "MagneticMultipoleP.Kn0L")
+    common = {
+        "bpm": BpmModel(resolution=0.0),
+        "beam": Beam(particles=1),
+        "effects": frozenset({Effect.LONGITUDINAL}),
+    }
+    with run(demo, tmp_path / "wanted", values=stable | {key: 2e-4}, turns=64, **common) as ring:
+        ring.wait()
+    wanted = BpmHistory.open(tmp_path / "wanted").turn_by_turn(0, 64).x.position.mean(axis=1)
+    # Calls of one turn and a change of one: the call it is made in tracks the turn it starts from alone.
+    ring = run(demo, tmp_path / "short", chunk=1, ramp_turns=1, turns=48, **common)
+    ring.update({key: 2e-4})
+    ring.plan(16, "inject")  # a bunch matched to the ring as the engine has it
+    with ring:
+        ring.wait()
+    got = BpmHistory.open(tmp_path / "short").turn_by_turn(16, 32).x.position.mean(axis=1)
+    assert got == pytest.approx(wanted, abs=1e-3 * np.abs(wanted).max())
 
 
 def test_a_run_slowed_to_its_rate_takes_a_change_within_a_call_not_a_chunk(demo, tmp_path):

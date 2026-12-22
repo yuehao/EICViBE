@@ -77,7 +77,9 @@ With the test machine's 50 particles, the vertical spectrum has lines at Q ± Qs
 
 With 500 particles the sidebands are 0.15 to 0.17 of the betatron line, and the test passed six runs in six (78 s for its module against 18 s), so it now uses 500. A test with 200 still failed.
 
-The chromaticity (Q' = 1.22, sigma_delta 5e-4, Qs 0.012) explains sidebands of 0.06 % of the line, not these, and their cause is not yet understood. Until it is, a virtual electron ring's tune readings with a few dozen particles can jump by Qs. Choosing the line at the centre of a symmetric pattern did not help: one sideband often dominates alone.
+**The cause (found 2026-12-22).** The sidebands were as large as they should be; the betatron line was missing. A ring's bunch was sampled and then centred exactly on the closed orbit, so its centroid had no betatron oscillation to start with: with 50 particles the vertical line was 0.36 um where a sample's centre moves by about 17 um, while the sidebands (0.2 to 0.6 um), made by each particle's own tune, do not cancel. The chromaticity explains them: Q' sigma_delta / Qs = 0.05 gives sidebands of about 2.5 % of the line in amplitude (0.06 % in power).
+
+The bunch now keeps the oscillation a sample has, the monitor averages spectra, and the test is back to the default 50 particles (ADR 0007, corrected the same day).
 
 ## Not done yet
 

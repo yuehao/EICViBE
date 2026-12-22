@@ -19,11 +19,13 @@ from eicvibe.diagnostics import (
     closed_orbit,
     read_hdf5,
     read_sdds,
+    read_sdds_page,
     tune,
     tune_of,
     write_hdf5,
     write_sdds,
 )
+from eicvibe.diagnostics.analysis import pickups_spectrum, strongest_line
 
 SDDS = Path(
     os.environ.get(
@@ -73,6 +75,16 @@ def test_a_tune_is_found_to_1e4_through_a_drift_and_noise():
     assert tune_of(sideband) == pytest.approx(0.012, abs=1e-3)
     assert tune_of(sideband, low=0.05) == pytest.approx(0.2345, abs=1e-4)
     assert math.isnan(tune_of(np.full(64, np.nan)))
+
+
+def test_many_pickups_together_give_the_tune_however_small_the_motion_is():
+    signals = np.array([oscillation(1024, 0.2345, 1.0, k) + 5 * oscillation(1024, 0.012) for k in range(4)])
+    assert strongest_line(pickups_spectrum(signals), 1024) == pytest.approx(0.012, abs=1e-3)
+    for size in (1.0, 1e-170, 1e-300):  # damped for hours: its square is below the smallest number
+        spectrum = pickups_spectrum(size * signals)
+        assert strongest_line(spectrum, 1024, low=0.05) == pytest.approx(0.2345, abs=1e-4)
+    for nothing in (0.0, np.nan):  # no tune, not a tune of 0
+        assert math.isnan(strongest_line(pickups_spectrum(np.full((4, 1024), nothing)), 1024))
 
 
 def test_analysis_reads_any_acquisition():
@@ -137,6 +149,47 @@ def test_the_sdds_layout_round_trips(tmp_path):
     assert back.x.position[valid] == pytest.approx(tbt.x.position[valid], abs=1e-9)
     assert np.array_equal(back.x.status, tbt.x.status)  # the lost readings say so
     assert back.y.position == pytest.approx(tbt.y.position, abs=1e-9)
+    assert back.x.intensity == pytest.approx(tbt.x.intensity, rel=1e-8)  # 1 nC, not rounded to 0
+
+
+def test_the_sdds_layout_keeps_a_sum_signal_of_a_few_nc_or_a_real_systems_counts(tmp_path):
+    """The layout has the A and B signals in 16-bit whole numbers; a virtual ring's charge is a few nC."""
+
+    def written(x: np.ndarray, y: np.ndarray | None, **metadata) -> tuple[TurnByTurn, dict]:
+        planes = [PlaneData(("a", "b"), np.arange(2.0), np.zeros((2, 3)), intensity) for intensity in (x, y)]
+        tbt = TurnByTurn("test", *planes, first_turn=0, time=None, metadata=metadata)
+        write_sdds(tbt, tmp_path / "sum.sdds")
+        return read_sdds(tmp_path / "sum.sdds"), read_sdds_page(tmp_path / "sum.sdds")
+
+    charge = np.array([[1.7, 1.7, 0.85], [1.7, 0.0123, np.nan]])
+    back, page = written(charge, charge / 2)
+    step = 1.7 / 65534
+    assert back.x.intensity == pytest.approx(np.nan_to_num(charge), abs=0.51 * step)
+    assert back.y.intensity == pytest.approx(np.nan_to_num(charge) / 2, abs=0.51 * step)
+    assert page["columns"]["arawX"].dtype.kind == "i" and page["columns"]["arawX"].max() == 32767
+    assert np.abs(page["columns"]["arawX"] - page["columns"]["brawX"]).max() <= 1  # split evenly
+    write_sdds(back, tmp_path / "again.sdds")  # in the same counts: nothing is lost by writing it again
+    assert np.array_equal(read_sdds(tmp_path / "again.sdds").x.intensity, back.x.intensity)
+
+    counts = np.array([[1201.0, 1203.0, 0.0], [-7.0, 65534.0, 3.0]])  # a real system's, odd ones too
+    back, page = written(counts, counts, sumPerCount=1.0)
+    assert np.array_equal(back.x.intensity, counts) and page["parameters"]["sumPerCount"] == 1.0
+    back, _ = written(counts * 10, None, sumPerCount=1.0)  # more than its counts can hold: other ones
+    assert back.x.intensity == pytest.approx(counts * 10, abs=10)
+    assert not back.y.intensity.any()
+
+    # A file without the parameter, as the real ones are: its counts are the sum signal.
+    text = (tmp_path / "sum.sdds").read_text(encoding="latin-1").splitlines()
+    names = [line for line in text if line.startswith("&parameter")]
+    position = next(k for k, line in enumerate(names) if "sumPerCount" in line)
+    body = text.index("! page number 1") + 1
+    del text[body + position], text[text.index(names[position])]
+    (tmp_path / "plain.sdds").write_text("\n".join(text), encoding="latin-1")
+    plain, page = read_sdds(tmp_path / "plain.sdds"), read_sdds_page(tmp_path / "plain.sdds")
+    assert "sumPerCount" not in page["parameters"]
+    assert np.array_equal(
+        plain.x.intensity.T.reshape(-1), page["columns"]["arawX"] + page["columns"]["brawX"]
+    )
 
 
 @pytest.mark.skipif(not SDDS.exists(), reason="no SDDS turn-by-turn file here")
@@ -150,6 +203,7 @@ def test_a_real_sdds_acquisition(tmp_path):
     again = read_sdds(tmp_path / "again.sdds")
     assert again.x.position == pytest.approx(tbt.x.position, abs=1e-6)
     assert np.array_equal(again.y.status, tbt.y.status)
+    assert np.array_equal(again.x.intensity, tbt.x.intensity)  # its own counts, odd ones too
 
 
 @pytest.mark.skipif(not HDF5.exists(), reason="no HDF5 turn-by-turn file of matrices here")

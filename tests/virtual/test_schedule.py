@@ -33,6 +33,26 @@ def test_a_change_ramps_in_as_a_half_cosine_and_a_newer_one_takes_over_from_wher
     assert s.changes == [] and s.values[Q] == 0.5
 
 
+def test_a_finished_change_is_due_to_the_engine_and_without_beam_every_moving_one_is():
+    s = schedule()
+    s.values[V] = 1e5
+    s.change(0, {Q: 1.0}, 100)
+    s.change(0, {C: 1e-4}, 50)
+    # The engine is left at each call's last turn: while a change goes on, the next call's ramp takes it on.
+    assert s.advance(40) == {}
+    # C's last turn was this call's last, a turn short of its end, and no ramp comes after it.
+    _, ramps = s.window(40, 10)
+    assert ramps[1].at(9)[C] < 1e-4
+    assert s.advance(50) == {C: 1e-4}
+    # Without beam nothing is tracked: the engine is told where the change is, then where it ends.
+    assert s.advance(75, tracked=False) == {Q: pytest.approx(s.value(Q, 75))} and 0.5 < s.values[Q] < 1.0
+    assert s.advance(120, tracked=False) == {Q: 1.0} and s.advance(140, tracked=False) == {}
+    # A program's settings are its own until it ends, and gives them back.
+    s.program = Program(frozenset({V}), lambda turns: (None, {V: 2e5 + 0.0 * turns}))
+    s.change(140, {V: 3e5}, 10)
+    assert s.advance(160, tracked=False) == {} and s.values[V] == 3e5 and s.end_program() == {V}
+
+
 def test_a_step_changes_the_values_at_once():
     s = schedule()
     assert s.change(10, {C: 1e-4}, 0) is True and s.values[C] == 1e-4 and s.window(10, 5)[1] == []
