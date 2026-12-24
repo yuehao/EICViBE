@@ -193,13 +193,17 @@ class Store:
         if disabled:
             self._run("DELETE FROM tokens WHERE user = ?", (name,))
 
-    def set_password(self, name: str, password: str | None = None) -> str:
+    def set_password(self, name: str, password: str | None = None, *, keep_tokens: bool = False) -> str:
+        """A new password (random unless given), which it returns. It ends the user's sessions and revokes
+        their API and agent tokens, as someone else may hold those too; ``keep_tokens`` keeps the tokens,
+        for a user who changes their own."""
         password = password or secrets.token_urlsafe(12)
         if not self._run(
             "UPDATE users SET password = ? WHERE name = ?", (hash_password(password), name)
         ).rowcount:
             raise KeyError(name)
-        self._run("DELETE FROM tokens WHERE user = ? AND kind = 'session'", (name,))
+        only = " AND kind = 'session'" if keep_tokens else ""
+        self._run(f"DELETE FROM tokens WHERE user = ?{only}", (name,))
         return password
 
     def check_password(self, name: str, password: str) -> User | None:
@@ -233,12 +237,21 @@ class Store:
         self._run("DELETE FROM tokens WHERE hash = ?", (_token_hash(token),))
 
     def tokens(self, user: str) -> list[dict[str, Any]]:
+        """A user's API and agent tokens, oldest first; ``id`` names one to :meth:`revoke`."""
         return [
-            {"label": r["label"], "created": r["created"], "kind": r["kind"]}
+            {"id": r["hash"][:16], "label": r["label"], "created": r["created"], "kind": r["kind"]}
             for r in self._rows(
                 "SELECT * FROM tokens WHERE user = ? AND kind IN ('api', 'agent') ORDER BY created", (user,)
             )
         ]
+
+    def revoke(self, user: str, ident: str) -> str:
+        """Revoke a user's API or agent token by its id (:meth:`tokens`); returns its label."""
+        for token in self.tokens(user):
+            if token["id"] == ident:
+                self._run("DELETE FROM tokens WHERE user = ? AND substr(hash, 1, 16) = ?", (user, ident))
+                return token["label"]
+        raise KeyError(f"{user} has no token {ident}")
 
     # -- machines, live settings, snapshots ----------------------------------------------------
 

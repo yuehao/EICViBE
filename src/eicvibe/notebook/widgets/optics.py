@@ -12,7 +12,7 @@ from typing import Any
 from traitlets import Unicode
 
 from eicvibe.api.optics import branch_optics, engine_infos
-from eicvibe.domain.lattice import Lattice
+from eicvibe.domain.lattice import Lattice, mode_of
 from eicvibe.engines.contracts import Fidelity, MachineOptics, OpticsResult, Options
 from eicvibe.store import Machine
 from eicvibe.virtual import default_engine
@@ -20,8 +20,8 @@ from eicvibe.virtual import default_engine
 from .. import workers
 from ._base import AlongS, Values
 
-type Key = tuple[str, str, str, str]
-"""(branch, engine, fidelity, mode)"""
+type Key = tuple[str, str, str, str | None]
+"""(branch, engine, fidelity, mode: None the lattice's own settings)"""
 
 
 class OpticsView(AlongS):
@@ -34,7 +34,8 @@ class OpticsView(AlongS):
     engine = Unicode().tag(sync=True)
     fidelity = Unicode("standard").tag(sync=True)
     mode = Unicode("").tag(sync=True)
-    """The operating mode whose settings the optics have; empty: the lattice's."""
+    """The operating mode whose settings the optics have, or ``design``: the lattice's own; empty: the one
+    the route or branch shown is run with (routes.yaml)."""
 
     def __init__(
         self,
@@ -54,13 +55,6 @@ class OpticsView(AlongS):
         self._computed: dict[Key, MachineOptics] = {}
         if result is not None:
             engine, fidelity = result.engine, result.fidelity.value
-            self._computed[(result.branch, engine, fidelity, mode or "")] = MachineOptics(
-                engine=engine,
-                version=None,
-                fidelity=result.fidelity,
-                results={result.branch: result},
-                notes={result.branch: "computed in this notebook"},
-            )
         super().__init__(
             machine,
             branch or (result.branch if result is not None else None),
@@ -71,12 +65,23 @@ class OpticsView(AlongS):
             strip=strip,
             height=height,
         )
+        if result is not None:
+            self._computed[self._key(result.branch, engine, fidelity, mode)] = MachineOptics(
+                engine=engine,
+                version=None,
+                fidelity=result.fidelity,
+                results={result.branch: result},
+                notes={result.branch: "computed in this notebook"},
+            )
+
+    def _key(self, branch: str, engine: str, fidelity: str, mode: str | None) -> Key:
+        return branch, engine, fidelity, mode_of(mode, self._views.own_mode(branch))
 
     def _reply(self, ident: int, method: str, args: dict[str, Any]) -> str | None:
         if method == "engines":
             return json.dumps([info.model_dump() for info in engine_infos()])
         if method == "optics":
-            key = (args["branch"], args["engine"], args["fidelity"], args.get("mode") or "")
+            key = self._key(args["branch"], args["engine"], args["fidelity"], args.get("mode"))
             if key in self._computed:
                 return self._branch_optics(key)
             self._compute(ident, key)
@@ -85,9 +90,9 @@ class OpticsView(AlongS):
 
     def _compute(self, ident: int, key: Key) -> None:
         branch, engine, fidelity, mode = key
-        if mode and mode not in self._modes:
+        if mode is not None and mode not in self._modes:
             raise ValueError(f"no operating mode {mode}")
-        values = (self._modes[mode] if mode else {}) | self._values
+        values = (self._modes[mode] if mode is not None else {}) | self._values
         computing = workers.optics(
             self._lattice, branch, engine, Options(fidelity=Fidelity(fidelity)), values, self._routes
         )
@@ -104,4 +109,4 @@ class OpticsView(AlongS):
         computing.add_done_callback(done)
 
     def _branch_optics(self, key: Key) -> str:
-        return branch_optics(self._lattice, self._computed[key], key[0], key[3] or None).model_dump_json()
+        return branch_optics(self._lattice, self._computed[key], key[0], key[3]).model_dump_json()

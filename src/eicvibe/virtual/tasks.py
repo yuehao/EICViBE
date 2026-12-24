@@ -22,10 +22,10 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 
-from eicvibe.domain.lattice import route_through
+from eicvibe.domain.lattice import mode_of, own_mode, route_through
 from eicvibe.domain.machine import RingPulses
 from eicvibe.engines.contracts import Effect, Fidelity
-from eicvibe.store import Machine, load_machine, read_beams, read_settings, write_beam
+from eicvibe.store import Machine, load_machine, mode_values, read_beams, write_beam
 from eicvibe.store.beams import DeliveredBeam
 from eicvibe.store.recipe import _plain
 from eicvibe.store.tasks import Requested, Task, read_task, task_bpms
@@ -71,11 +71,9 @@ def run_task(
     runs = Path(runs)
     directory = runs / name / datetime.now(UTC).strftime("%Y%m%d-%H%M%S-%f")
     lattice, registry = machine.lattice, machine.registry
-    values = (
-        {(s.occurrence, s.parameter): s.value for s in read_settings(folder, task.mode, lattice)}
-        if task.mode
-        else {}
-    )
+    # Its own mode, or by default the one of every route through its branches, where they have the same.
+    mode = mode_of(task.mode, own_mode(lattice, machine.routes, task.branches))
+    values = mode_values(folder, mode, lattice, task.branches)
     beam = Beam(**task.beam.model_dump(include=set(Beam.model_fields)))
     jitter = Jitter(**task.beam.jitter.model_dump())
     common = {

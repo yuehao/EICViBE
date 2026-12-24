@@ -100,6 +100,10 @@ class VaOptions(BaseModel):
     rings: list[str]
     routes: list[str]
     modes: list[str]
+    own_modes: dict[str, str] = Field(
+        description="The mode a ring (ring:<name>) or a route (route:<name>) is run with unless another is "
+        "chosen; one that is not here has the lattice's own settings"
+    )
     engines: list[EngineChoice]
     fidelities: list[str]
     sandbox_quota: int
@@ -112,7 +116,7 @@ class MachineEntry(BaseModel):
     target: str = Field(description="The ring's branch name, or the route's name")
     engine: str | None
     fidelity: str
-    mode: str | None
+    mode: str | None = Field(description="The operating mode it runs in; none: the lattice's own settings")
     shared: bool
     owner: str
     parent: str | None
@@ -151,7 +155,11 @@ class NewMachine(BaseModel):
     target: str
     engine: str | None = None
     fidelity: str = "standard"
-    mode: str | None = None
+    mode: str | None = Field(
+        None,
+        description="An operating mode, or design (the lattice's own settings); by default the one its "
+        "route is run with (own_modes)",
+    )
     shared: bool = True
     particles: int = Field(50, ge=1, le=100_000)
     rate: float | None = Field(None, gt=0)
@@ -338,6 +346,7 @@ class TokenIssued(BaseModel):
 
 
 class TokenEntry(BaseModel):
+    id: str = Field(description="Names it to revoke it; not the token")
     label: str
     created: str
     kind: str = "api"
@@ -515,6 +524,16 @@ class TuneReading(BaseModel):
     settled: bool = Field(description="No setting ramped during those turns")
 
 
+def caller(va: VirtualAccelerator | None, request: Request) -> User:
+    """Who sends a request: by its ``Authorization: Bearer`` token or its session cookie, else anonymous."""
+    if va is None:
+        return ANONYMOUS
+    header = request.headers.get("authorization", "")
+    bearer = header.startswith("Bearer ")
+    token = header.removeprefix("Bearer ").strip() if bearer else request.cookies.get(COOKIE)
+    return (va.store.resolve_token(token) if token else None) or ANONYMOUS
+
+
 def va_router(get: Callable[[], VirtualAccelerator | None]) -> APIRouter:
     """The ``/va`` routes, on whatever virtual accelerator ``get`` returns (None: none here)."""
     router = APIRouter(prefix="/va", tags=["virtual accelerator"])
@@ -528,17 +547,7 @@ def va_router(get: Callable[[], VirtualAccelerator | None]) -> APIRouter:
         return va
 
     def user(request: Request) -> User:
-        va = get()
-        if va is None:
-            return ANONYMOUS
-        header = request.headers.get("authorization", "")
-        token = (
-            header.removeprefix("Bearer ").strip()
-            if header.startswith("Bearer ")
-            else request.cookies.get(COOKIE)
-        )
-        found = va.store.resolve_token(token) if token else None
-        return found or ANONYMOUS
+        return caller(get(), request)
 
     Caller = Annotated[User, Depends(user)]
 
@@ -606,7 +615,7 @@ def va_router(get: Callable[[], VirtualAccelerator | None]) -> APIRouter:
         va = service()
         if me is ANONYMOUS or va.store.check_password(me.name, body.old) is None:
             raise HTTPException(401, "wrong password")
-        va.store.set_password(me.name, body.new)
+        va.store.set_password(me.name, body.new, keep_tokens=True)
         va.store.act(me.name, "change password")
         return Response(status_code=204)
 
@@ -627,6 +636,18 @@ def va_router(get: Callable[[], VirtualAccelerator | None]) -> APIRouter:
         token = va.store.issue_token(me.name, body.kind, body.label)
         va.store.act(me.name, "issue token", label=body.label, kind=body.kind)
         return TokenIssued(token=token, label=body.label)
+
+    @router.delete("/me/tokens/{ident}", status_code=204)
+    def revoke_token(me: Caller, ident: str) -> Response:
+        """Revoke one of the caller's API or agent tokens: whatever uses it is refused from now on."""
+        va = service()
+        if me is ANONYMOUS:
+            raise HTTPException(401, "log in first")
+        if me.agent:
+            raise HTTPException(403, "an agent's token cannot revoke tokens")
+        label = call(lambda: va.store.revoke(me.name, ident))
+        va.store.act(me.name, "revoke token", label=label)
+        return Response(status_code=204)
 
     # -- machines -------------------------------------------------------------------------------
 
@@ -929,7 +950,7 @@ def va_router(get: Callable[[], VirtualAccelerator | None]) -> APIRouter:
     def reset_password(me: Caller, name: str) -> UserCreated:
         va = service()
         admin(me)
-        password = call(lambda: va.store.set_password(name))
+        password = call(lambda: va.store.set_password(name))  # revokes their tokens too
         va.store.act(me.name, "reset password", name=name)
         role = next(u["role"] for u in va.store.users() if u["name"] == name)
         return UserCreated(name=name, role=role, password=password)

@@ -236,9 +236,11 @@ export function CheckView(props: Props) {
         {props.ai && run ? (
           <button
             type="button"
-            disabled={!check || busy || explanation.busy || !props.ai.available}
+            disabled={!check || busy || explanation.busy || !props.ai.available || !!props.ai.refusal}
             title={
-              props.ai.available
+              props.ai.refusal
+                ? `Not open to you now: ${props.ai.refusal}`
+                : props.ai.available
                 ? `${aiName(props.ai)} reads these numbers and writes a few sentences (seconds; it can be wrong)`
                 : `No model answers now: ${props.ai.reason}`
             }

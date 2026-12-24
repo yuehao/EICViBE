@@ -7,8 +7,11 @@ import { useCallback, useEffect, useRef, useState } from "react";
 
 import { ai, type AiStatus, type AskRequest, type ExplainCheck } from "../api/ai";
 
-/** The AI features' status while they are on (null when off): checked on load and once a minute. */
-export function useAi(): AiStatus | null {
+/**
+ * The AI features' status while they are on (null when off): checked on load, once a minute, and when
+ * ``who`` is logged in changes (a cloud model answers only people with an account).
+ */
+export function useAi(who?: string): AiStatus | null {
   const [status, setStatus] = useState<AiStatus | null>(null);
   useEffect(() => {
     const controller = new AbortController();
@@ -19,7 +22,7 @@ export function useAi(): AiStatus | null {
       controller.abort();
       window.clearInterval(timer);
     };
-  }, []);
+  }, [who]);
   return status?.enabled ? status : null;
 }
 
@@ -95,6 +98,7 @@ export function AskAi(props: { status: AiStatus; context(): Omit<AskRequest, "qu
   const [open, setOpen] = useState(false);
   const [question, setQuestion] = useState("");
   const answer = useAnswer();
+  const may = props.status.available && !props.status.refusal;
   const ask = () => {
     const context = props.context();
     if (!context || !question.trim()) return;
@@ -106,7 +110,7 @@ export function AskAi(props: { status: AiStatus; context(): Omit<AskRequest, "qu
         type="button"
         aria-expanded={open}
         onClick={() => setOpen((o) => !o)}
-        title={props.status.available ? `Ask ${aiName(props.status)} about what the viewer shows` : `No model answers: ${props.status.reason}`}
+        title={props.status.refusal ? `The AI features: ${props.status.refusal}` : props.status.available ? `Ask ${aiName(props.status)} about what the viewer shows` : `No model answers: ${props.status.reason}`}
       >
         ✦ Ask
       </button>
@@ -128,11 +132,13 @@ export function AskAi(props: { status: AiStatus; context(): Omit<AskRequest, "qu
           />
           <div className="ai-row">
             <span className="muted">
-              {props.status.available
-                ? `About the branch shown, the selected element and the optics computed; answered by ${aiName(props.status)}.`
-                : `No model answers now (${props.status.reason}). An administrator can set one up.`}
+              {props.status.refusal
+                ? `Not open to you now: ${props.status.refusal}.`
+                : props.status.available
+                  ? `About the branch shown, the selected element and the optics computed; answered by ${aiName(props.status)}.`
+                  : `No model answers now (${props.status.reason}). An administrator can set one up.`}
             </span>
-            <button type="button" onClick={ask} disabled={!question.trim() || answer.busy || !props.status.available}>
+            <button type="button" onClick={ask} disabled={!question.trim() || answer.busy || !may}>
               Ask
             </button>
           </div>

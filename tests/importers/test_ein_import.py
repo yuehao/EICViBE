@@ -17,6 +17,7 @@ from eicvibe.domain.machine import assemble_registry  # noqa: E402
 from eicvibe.importers.machine import (  # noqa: E402
     assemble,
     describe,
+    mode_changes,
     repository,
     update_machine,
     write_new_machine,
@@ -26,6 +27,7 @@ from eicvibe.store import (  # noqa: E402
     check_machine,
     load_lattice,
     load_machine,
+    mode_values,
     name_ids,
 )
 from eicvibe.store.machine import ROUTES_FILE, read_routes_file  # noqa: E402
@@ -64,13 +66,13 @@ def routes(lattice):
     return {r.name: r for r in read_routes_file(MACHINE / ROUTES_FILE, lattice)}
 
 
-def fresh(tmp_path: Path, recipe_text: str | None = None) -> Path:
-    """An empty machine folder with the EIN's recipe (its design files where they are) and routes."""
+def fresh(tmp_path: Path, recipe_text: str | None = None, source: Path = MACHINE) -> Path:
+    """An empty machine folder with ``source``'s recipe (its design files where they are) and routes."""
     folder = tmp_path / "machine"
     folder.mkdir(parents=True)
-    text = recipe_text or (MACHINE / IMPORT_FILE).read_text()
+    text = recipe_text or (source / IMPORT_FILE).read_text()
     (folder / IMPORT_FILE).write_text(text.replace("designs: ..", f"designs: {FOLDER}", 1))
-    (folder / ROUTES_FILE).write_text((MACHINE / ROUTES_FILE).read_text())
+    (folder / ROUTES_FILE).write_text((source / ROUTES_FILE).read_text())
     return folder
 
 
@@ -184,27 +186,61 @@ def test_the_rte_runs_from_the_extraction_septa_to_the_esrs_injection_and_has_14
     ]
 
 
-def test_ltr_starts_with_the_preinjector_beam(ein):
+def test_ltr_starts_with_its_designs_beam_and_the_delivered_one_is_carried_to_it(ein):
+    """The LTR of einlattices' branch LTR starts from other optics than any beam of the preinjector's in
+    the repository: the folder's beam, rr6's, is carried to them (the recipe's ``optics: branch``)."""
     from eicvibe.geometry import floor_geometry
 
     start = ein.lattice.layout("ltr").placements[0].element
-    assert (start.TwissP.beta_a, start.TwissP.beta_b, start.TwissP.etap_x) == (9.06696, 20.3877, -0.011)
-    # Its heading is beam_pre_inj.bmad's in the RCS's frame (the floor's is the RTE survey's).
+    twiss = start.TwissP
+    assert (twiss.beta_a, twiss.alpha_a, twiss.beta_b, twiss.alpha_b) == (1.97, 0.38, 8.93, -1.47)
+    assert (twiss.eta_x, twiss.etap_x) == (0.0165, -0.011)
+    beam = load_machine(MACHINE).beams["ltr"]
+    p = beam.particles - beam.particles.mean(axis=0)
+    p[:, :4] -= np.outer(p[:, 5], p[:, 5] @ p[:, :4] / (p[:, 5] @ p[:, 5]))  # what goes with delta
+    for i, beta, alpha, emittance in ((0, 1.97, 0.38, 4.939e-8), (2, 8.93, -1.47, 3.167e-8)):
+        x, px = p[:, i], p[:, i + 1]
+        area = math.sqrt(np.mean(x * x) * np.mean(px * px) - np.mean(x * px) ** 2)
+        assert (np.mean(x * x) / area, -np.mean(x * px) / area) == pytest.approx((beta, alpha), rel=1e-6)
+        assert area == pytest.approx(emittance, rel=1e-3)  # PARMELA's
+    assert len(p) == 19998 and "carried" in beam.source["optics"]
+    # Its heading in the RCS's frame (the floor's is the RTE survey's): 9 degrees, by its Penner bends.
     geometry = floor_geometry(ein.lattice)
     rcs, ltr = (geometry.branches[ein.lattice.layout(n).id].frames[0].entrance for n in ("rcs", "ltr"))
-    assert rcs.inverse().compose(ltr).angles[0] == pytest.approx(0.157101307179585)
+    assert rcs.inverse().compose(ltr).angles[0] == pytest.approx(math.pi / 20, abs=1e-12)
     assert start.ReferenceP.species_ref == "electron"
 
 
-def test_the_ltr_keeps_its_names_its_bpms_and_its_injection_angle(ein):
+def test_the_ltr_keeps_its_names_its_instruments_and_its_injection_angle(ein, recipe):
     # Converted from Bmad with its writer's losses corrected (eicvibe.importers.bmad).
     ltr = ein.lattice.layout("ltr").placements
     kinds = {p.name: p.kind.value for p in ltr}
     assert kinds["ltr_qua01"] == "Quadrupole" and kinds["ltr_cor12"] == "Kicker"
-    assert [p.name for p in ltr if p.kind.value == "Instrument"] == [f"ltr_bpm{i:02d}" for i in range(1, 18)]
+    # Its instruments: 17 BPMs, six screens and three beam current monitors, which are no BPMs.
+    instruments = {p.name: set(p.element.tags) for p in ltr if p.kind.value == "Instrument"}
+    assert {n for n, tags in instruments.items() if not tags} == {f"ltr_bpm{i:02d}" for i in range(1, 18)}
+    assert {n for n, tags in instruments.items() if tags == {"SCREEN"}} == {
+        f"ltr_scr0{i}" for i in range(1, 7)
+    }
+    assert {n for n, tags in instruments.items() if tags == {"CURRENT_MONITOR"}} == {
+        f"ltr_bcm0{i}" for i in range(1, 4)
+    }
+    ltr_id = ein.lattice.layout("ltr").id
+    bpms = [ein.lattice.placement(b.occurrence) for b in describe(ein, recipe).bpms]
+    assert [p.name for p in bpms if p.branch_id == ltr_id] == [f"ltr_bpm{i:02d}" for i in range(1, 18)]
+    # Its 14 correctors, in beam order by number: the RCS's type (in_place) but for the short ltr_cor13,
+    # each with its middle where Tao has the file's (0.30436 m, by their exits).
+    correctors = {p.name: p for p in ltr if p.kind.value == "Kicker"}
+    assert list(correctors) == [f"ltr_cor{i:02d}" for i in range(1, 15)]
+    assert {n: p.length for n, p in correctors.items() if p.length != 0.308} == {"ltr_cor13": 0.11}
+    for name, tao in (("ltr_cor09", 50.84996), ("ltr_cor14", 60.520287)):
+        assert correctors[name].s_exit - 0.154 == pytest.approx(tao - 0.30436 / 2, abs=1e-6)
+    # Nothing else moved: ltr_bpm15 and ltr_qua14 have the file's 22.2 cm between them.
+    at = {p.name: p for p in ltr}
+    assert at["ltr_qua14"].s_enter - at["ltr_bpm15"].s_exit == pytest.approx(0.222, abs=1e-9)
     assert not [p.name for p in ltr if "_l10" in p.name]  # no names of Bmad's superposition slaves
-    # A particle launched on the LTR's axis meets the RCS where Bmad's design has it: 34.6 mm inside,
-    # heading out at 4.92 mrad, for the injection kicker to put on the axis.
+    # A particle launched on the LTR's axis meets the RCS where Bmad's design has it: 36.4 mm inside,
+    # heading out at 4.94 mrad, for the injection kicker to put on the axis.
     xsuite = pytest.importorskip("eicvibe.engines.xsuite")
     from eicvibe.engines.contracts import Options
 
@@ -212,8 +248,25 @@ def test_the_ltr_keeps_its_names_its_bpms_and_its_injection_angle(ein):
         xsuite.XsuiteEngine().open(ein.lattice, "ltr").track_beam(np.zeros((1, 6)), 1, (), Options()).final
     )
     assert final[0, :2] == pytest.approx(
-        [-3.463042e-2, 4.924294e-3], abs=1e-8
-    )  # Tao: -3.46304199e-2, 4.92429441e-3
+        [-3.638044355e-2, 4.937998964e-3], abs=1e-9
+    )  # Tao's, on LTR_full_40.bmad
+
+
+def test_the_ltrs_design_has_the_optics_tao_gives_it(ein):
+    """The design as its file has it, not matched: at P1 and P2 and where it lands (Tao's values)."""
+    pytest.importorskip("xtrack")
+    from eicvibe.engines import engine, route_optics
+
+    direct = next(r for r in routes(ein.lattice).values() if r.name == "direct")
+    optics = route_optics(engine("xsuite"), ein.lattice, direct)
+    for name, *tao in (
+        ("ltr_mark_p1", 28.4, 2.1377, 28.4, 2.1377, 0.02315206212, 0.001162570143),
+        ("ltr_mark_p2", 28.39956716, -2.137680145, 28.39956716, -2.137680145, 0.04849609124, 0.001162570143),
+        ("ltr_pat01__y", 22.57276147, 2.910360187, 6.621218933, -1.163618681, 0.03507953168, 0.002958983422),
+    ):
+        at = optics.at(ein.lattice.placement(name, branch="ltr").id)
+        ours = [getattr(at, q) for q in ("beta_x", "alpha_x", "beta_y", "alpha_y", "eta_x", "etap_x")]
+        assert ours == pytest.approx(tao, rel=1e-4, abs=1e-5), name
 
 
 def test_registry_covers_every_branch_and_the_septum_once(ein, recipe):
@@ -252,7 +305,7 @@ def test_every_ein_element_has_an_eic_name(ein, recipe):
     }
     assert names["ltr_qua05"] == "ltr-q7:1" and names["ltr_qua06"] == "ltr-q7:2"  # one metre, two quads
     assert names["ltr_qua01"] == "ltr-q1" and names["ltr_qua08"] == "ltr-q37:2"
-    assert names["ltr_bpm01"] == "ltr-b2" and names["ltr_bpm06"] == "ltr-b18"
+    assert names["ltr_bpm01"] == "ltr-b1" and names["ltr_bpm06"] == "ltr-b18:1"  # one metre with a screen
     assert registry.slot_of(lattice.placement("iseptum", branch="itl").id).name == "bar-sptm18"  # one magnet
     assert not [p for p in registry.naming_problems(repository(recipe)) if "signal" not in p]
 
@@ -284,7 +337,7 @@ def test_a_new_machine_folder_holds_the_lattice_devices_and_beams(ein, recipe, t
     assert "{name: ltr_qua01, eic: ltr-q1, element: ltr.ltr_qua01, id: occ_" in ltr
     assert machine.source["madx"].startswith("MAD-X") and len(machine.source["files"]) == 11  # 4: preinjector
     assert list(machine.beams) == ["ltr"] and machine.beams["ltr"].charge == 1.7e-9  # what it delivers
-    assert not (folder / "settings").exists() or not list((folder / "settings").iterdir())  # no BAR mode
+    assert [f.name for f in (folder / "settings").iterdir()] == ["bar.yaml"]  # the LTR's setting for the BAR
     assert {r.name: len(r.stored) for r in machine.routes} == {"direct": 0, "bar": 1}  # people's routes.yaml
     assert list(machine.ramps) == ["rcs"]  # the RCS's, from its parameter database
     assert check_machine(folder) == []
@@ -316,36 +369,61 @@ def test_assembly_is_reproducible(ein):
     assert assemble(MACHINE).lattice.digest == ein.lattice.digest
 
 
-def test_the_machine_folder_is_what_its_recipe_makes(ein):
-    """The folder's lattice files differ from an import not matched only by the matched strengths and
-    match step p1's change: the LTR's first drift, and the line's start on the floor it moves."""
-    changes = update_machine(MACHINE, ein)
-    folder = load_lattice(MACHINE)  # the changes name the folder's ids
-    lengths = {(folder.element(c.id).name, c.old, c.new) for c in changes if c.field == "length"}
-    assert lengths == {("ltr.dr001", 1.106641, 0.82)}  # the folder's, the import's
-    assert {c.field for c in changes} <= {"MagneticMultipoleP.Kn1", "length", "FloorP.x", "FloorP.z"}
+def test_the_machine_folder_is_what_its_recipe_makes(ein, recipe):
+    """An import finds nothing to change in the folder's lattice files, nor in the BAR mode's settings."""
+    assert update_machine(MACHINE, ein) == ()
+    assert mode_changes(MACHINE, load_lattice(MACHINE), recipe) == []
 
 
-def test_the_gun_area_stays_where_the_survey_before_put_it(ein):
-    """The preinjector's last drift is what its survey's floor gives (5 cm, not its padded 34.3 cm) and the
-    LTR's first drift 28.66 cm longer (EIN/studies/ltr_drift_9d6d948): the cathode where survey 2052M1006
-    has it along the linac, relative to the RCS. Only the LTR's quadrupoles before P1 are matched again:
-    ltr_qua02 turns focusing, its supply wired so."""
+def test_strengths_and_lengths_are_the_designers(ein, recipe, tmp_path):
+    """No strength, no drift and no total length of the lines is ours (the user, 2026-12-22): the folder's are
+    those of the design files read as they are, but for the LTR's 13 correctors of the RCS's type, 3.6 mm
+    longer about their middles. The BAR mode's are LTR_P1.bmad's own, its overrides at its end."""
+    from eicvibe.importers.madx import import_madx
+
+    lattice = load_lattice(MACHINE)
+    for branch in ("ltr", "itl", "etl"):
+        source = FOLDER / recipe.branches[branch].file
+        design = import_madx(source, name=branch, workdir=tmp_path).lattice
+        design = design.layout(design.branches[0].id)
+        ours = lattice.layout(branch)
+        assert ours.length == pytest.approx(design.length, abs=1e-9)
+        theirs = {p.name: p for p in design.placements}
+        both = [(p, theirs[p.name]) for p in ours.placements if p.name in theirs]  # not our forks and patches
+        quads = [pair for pair in both if pair[0].kind.value == "Quadrupole"]
+        assert len(quads) == {"ltr": 15, "itl": 6, "etl": 6}[branch]
+        for quad, given in quads:
+            assert quad.element.MagneticMultipoleP == given.element.MagneticMultipoleP
+            assert quad.s_exit == pytest.approx(given.s_exit, abs=1e-9)
+        changed = {p.name: abs(p.length - given.length) for p, given in both if p.length != given.length}
+        assert len([n for n in changed if n.startswith("ltr_cor")]) == (13 if branch == "ltr" else 0)
+        assert all(by < 3.7e-3 for by in changed.values())
+    length = {e.name: e.length for e in lattice.elements}
+    assert (length["ltr.dr001a"], length["prj.pre-dt7647"]) == (0.10523, pytest.approx(0.3430047))
+
+    text = (FOLDER / recipe.modes["bar"].strengths[0].bmad).read_text()
+    given = {f"ltr_qua{n}": float(k) for n, k in re.findall(r"(?m)^\s*LTR_QUA(\d+)\[K1\] = *(\S+)", text)}
+    bar = mode_values(MACHINE, "bar", lattice)
+    assert {lattice.placement(o).name: k for (o, _), k in bar.items()} == pytest.approx(given, rel=1e-14)
+    assert sorted(given) == [f"ltr_qua{i:02d}" for i in range(1, 7)]
+    # Each supply gives both settings: a quadrupole keeps its polarity from one to the other.
+    assert all(k * lattice.placement(o).element.MagneticMultipoleP.Kn1 > 0 for (o, _), k in bar.items())
+
+
+def test_the_line_starts_where_its_designers_lengths_put_it(ein):
+    """The LTR's start, from the RCS, and the cathode: 7 mm further back along the linac than in survey
+    2052M1006 (EIN/studies/ltr_drift_9d6d948), by the designers' lengths alone."""
     from eicvibe.geometry import floor_geometry
 
     lattice = load_lattice(MACHINE)
-    length = {e.name: e.length for e in lattice.elements}
-    assert length["prj.pre-dt7647"] == 0.05 and length["ltr.dr001"] == 1.106641
-    imported = {e.name: e.length for e in ein.lattice.elements}  # the recipe's elements, the match not yet
-    assert imported["prj.pre-dt7647"] == 0.05 and imported["ltr.dr001"] == 0.82
     geometry = floor_geometry(lattice)
     rcs, ltr = (geometry.branches[lattice.layout(n).id].frames[0].entrance for n in ("rcs", "ltr"))
     start = rcs.inverse().compose(ltr)  # in the RCS's frame (the floor's is the RTE survey's)
-    assert (start.r[0], start.r[2]) == pytest.approx((-9.331390, -60.727120), abs=1e-6)  # 28.66 cm back
-    quad = lattice.placement("ltr_qua02", branch="ltr").element.MagneticMultipoleP.Kn1
-    assert quad > 0.5
-    # The one supply its design exceeds; ltr_qua02's is wired for it.
-    assert [p.split(":")[1].strip() for p in check_machine(MACHINE)] == ["prj/pre-q1166"]
+    assert (start.r[0], start.r[2]) == pytest.approx((-9.287095, -60.444198), abs=1e-6)
+    # The one supply its design exceeds, and the RCS's cavities, whose range in devices/rf.yaml is twice
+    # their injection voltage: a placeholder its 9 GeV ramp goes beyond. None of the BAR mode's.
+    problems = [p.split(":")[1].strip() for p in check_machine(MACHINE)]
+    assert problems == ["prj/pre-q1166", "ramp rcs", "ramp rcs"]
 
 
 def test_the_floor_plan_closes_through_the_one_septum(ein, recipe):
@@ -374,7 +452,7 @@ def test_the_floor_plan_closes_through_the_one_septum(ein, recipe):
     rcs, ltr = (geometry.branches[lattice.layout(n).id].frames[0].entrance for n in ("rcs", "ltr"))
     start = rcs.inverse().compose(ltr)
     assert (start.r[0], start.r[2], start.angles[0]) == pytest.approx(
-        (-9.286544, -60.444009, 0.157101307), abs=1e-6
+        (-9.287095, -60.444198, math.pi / 20), abs=1e-6
     )
 
     def frames(name, branch):
@@ -529,63 +607,47 @@ def test_ring_magnets_are_strung_by_family_and_line_magnets_powered_alone(ein, r
     assert not any(c.series for c in alone.circuits)
 
 
-def test_once_matched_the_bar_is_transparent_and_both_routes_land_matched(ein, recipe, tmp_path, capsys):
-    pytest.importorskip("scipy")
+def test_each_route_lands_matched_in_its_own_setting(ein):
+    """The designers' two settings of the LTR: the lattice's, direct operation's, brings the beam to the RCS
+    matched but for 35 mm of dispersion; the BAR mode's, which the bar route is run with, to the BAR. Out of
+    the BAR the beam lands in the RCS mismatched, in either plane (a question to the designers); and a route
+    in the other's setting lands four times mismatched."""
     pytest.importorskip("xtrack")
     from eicvibe.engines import engine, machine_optics, route_optics
-    from eicvibe.importers.matching import match_design
-    from eicvibe.store.cli import main
+    from eicvibe.engines.match import mismatch
+    from eicvibe.importers.matching import _left
 
-    folder = fresh(tmp_path)
-    write_new_machine(folder, ein)  # the design files' strengths
-    files = {b: folder / "lattice" / f"{b}.yaml" for b in ("ltr", "itl", "etl")}
-    before = {b: f.read_text().splitlines() for b, f in files.items()}
-    assert main(["import", str(folder), "--match"]) == 0
-    report = capsys.readouterr().out
-    assert "NOT MATCHED" not in report and "left where itl lands" in report
-    for branch, path in files.items():
-        changed = [b for b, a in zip(before[branch], path.read_text().splitlines(), strict=True) if a != b]
-        # Only quadrupoles' strengths, and match step p1's drift with the line's start it moves back.
-        p1 = ("ltr.dr001:", "FloorP:") if branch == "ltr" else ()
-        assert changed and all("Kn1: " in line or line.strip().startswith(p1) for line in changed)
-    assert len(re.findall(r"ltr\.dr001: \{kind: Drift, length: 1\.106641\}", files["ltr"].read_text())) == 1
-    # Step p1 turns ltr_qua02 focusing: its supply, made for the design's defocusing strength, is people's
-    # to wire again; its drift moves LTR elements into the next metre of their EIC names (`eicvibe build`).
-    problems = check_machine(folder)
-    assert sorted(p.split(":")[0] for p in problems) == ["names", "power"]
-    assert any(p.startswith("power: ltr/ltr_qua02: ltr_qua02 needs -") for p in problems)
-    lattice = load_lattice(folder)
+    xsuite, machine = engine("xsuite"), load_machine(MACHINE)
+    lattice, routes = machine.lattice, {r.name: r for r in machine.routes}
+    assert {name: r.mode for name, r in routes.items()} == {"direct": None, "bar": "bar"}
+    modes = {None: {}, "bar": mode_values(MACHINE, "bar", lattice)}
+    whole = machine_optics(xsuite, lattice)
 
-    # Transparent: from P2 on the beam has the same optics through the BAR as past it, and it lands
-    # with the RCS's own optics either way.
-    xsuite = engine("xsuite")
-    routes = {r.name: r for r in load_machine(folder).routes}
-    direct, bar = (route_optics(xsuite, lattice, routes[n]) for n in ("direct", "bar"))
-    merge = lattice.placement("ltr_qua11", branch="ltr").id
-    for key, tolerance in (
-        ("beta_x", 1e-2),
-        ("alpha_x", 1e-2),
-        ("beta_y", 1e-2),
-        ("alpha_y", 1e-2),
-        ("eta_x", 1e-4),
-    ):
-        assert getattr(bar.at(merge), key) == pytest.approx(
-            getattr(direct.at(merge), key), rel=1e-2, abs=tolerance
+    def lands(route, line, ring, mode):
+        """The mismatches of the beam where ``line`` ends to the ring's own optics where it lands, and the
+        dispersion the ring does not have (m) with its invariant (m)."""
+        [fork] = [f for f in lattice.forks if f.from_branch == lattice.layout(line).id and f.to_occurrence
+                  and f.to_branch == lattice.layout(ring).id]  # fmt: skip
+        beam = route_optics(xsuite, lattice, routes[route], values=modes[mode])
+        at, own = (
+            beam.at(lattice.layout(line).placements[-1].id),
+            whole[lattice.layout(ring).id].at(fork.to_occurrence),
         )
-    periodic = machine_optics(xsuite, lattice)[lattice.layout("rcs").id]
-    inside = {p.id for p in lattice.layout("rcs").placements}
-    for optics in (direct, bar):
-        for plane in ("beta_x", "beta_y"):
-            peak = max(
-                b for o, b in zip(optics.occurrences, getattr(optics, plane), strict=True) if o in inside
-            )
-            assert peak == pytest.approx(max(getattr(periodic, plane)), rel=1e-2)  # no beating round the RCS
+        bmag = [
+            mismatch(*(getattr(o, f"{k}_{p}") for o in (at, own) for k in ("beta", "alpha"))) for p in "xy"
+        ]
+        eta, _, h = _left(at, own)
+        return bmag, eta, h
 
-    # The ITL matches beta and alpha into the BAR; the dispersion it cannot match is reported.
-    again = match_design(lattice, recipe.match, routes)
-    assert again.success and all(m.values == m.start for m in again.steps.values())  # nothing to change
-    assert again.steps["itl"].stretches["itl"].bmag_before == pytest.approx((1.0, 1.0), abs=1e-3)
-    assert again.left["itl"][2] > 0.01  # H: the ITL's bends need beta ~16 m at D1, the bypass gives more
+    bmag, eta, h = lands("direct", "ltr", "rcs", None)
+    assert bmag == pytest.approx([1, 1], abs=2e-4)
+    assert (eta, h) == (pytest.approx(0.0351, abs=2e-4), pytest.approx(0.00132, abs=2e-5))
+    bmag, eta, h = lands("bar", "itl", "bar", "bar")
+    assert bmag == pytest.approx([1.0001, 1.0017], abs=2e-4)
+    assert abs(eta) == pytest.approx(0.0035, abs=2e-4) and h < 1e-4
+    bmag, _, _ = lands("bar", "ltr", "rcs", "bar")
+    assert bmag == pytest.approx([1.806, 1.232], abs=2e-3)
+    assert lands("bar", "itl", "bar", None)[0][0] > 4 and lands("direct", "ltr", "rcs", "bar")[0][0] > 4
 
 
 def test_the_routes_go_once_round_the_rcs_and_on_along_the_rte(ein):
@@ -625,3 +687,90 @@ def test_the_routes_go_once_round_the_rcs_and_on_along_the_rte(ein):
     for column in ("beta_x", "alpha_x", "beta_y", "eta_x"):  # continuous across the acceleration
         values = getattr(optics, column)
         assert values[at + 1] == pytest.approx(values[at], rel=1e-9, abs=1e-12), column
+
+
+# -- the machine for the 18 GeV (80-cell) RCS, a folder of its own beside it -------------------------------
+
+MACHINE_18 = FOLDER / "machine_18GeV"
+needs_18 = pytest.mark.skipif(not (MACHINE_18 / IMPORT_FILE).exists(), reason="no 18 GeV folder")
+
+
+@pytest.fixture(scope="module")
+def ein18():
+    return assemble(MACHINE_18)
+
+
+@needs_18
+def test_the_18gev_folder_is_what_its_recipe_makes_with_the_same_injector(ein, ein18):
+    assert update_machine(MACHINE_18, ein18) == ()
+    assert mode_changes(MACHINE_18, load_lattice(MACHINE_18), read_recipe(MACHINE_18)) == []
+    assert connections(ein18.lattice).keys() == connections(ein.lattice).keys()
+
+    def line(lattice, branch):
+        return [
+            (p.name, p.kind, p.s_exit, getattr(p.element, "MagneticMultipoleP", None))
+            for p in lattice.layout(branch).placements
+        ]
+
+    for branch in ("prj", "prj_gun", "prj_spin", "itl", "bar", "etl"):
+        assert line(ein18.lattice, branch) == line(ein.lattice, branch), branch
+    # the two rings' LTRs differ in strengths after P2 alone, nothing is elsewhere
+    ours, theirs = line(ein18.lattice, "ltr"), line(ein.lattice, "ltr")
+    assert [p[:2] for p in ours] == [p[:2] for p in theirs]
+    assert [p[2] for p in ours] == pytest.approx([p[2] for p in theirs], abs=1e-9)
+    assert {a[0] for a, b in zip(ours, theirs, strict=True) if a[3] != b[3]} == {
+        *(f"ltr_qua{i:02d}" for i in range(7, 16)),
+        "ltr_dip03",
+        "ltr_dip04",
+    }
+
+
+@needs_18
+def test_the_18gev_rings_lattice_and_fields_are_the_designers(ein18):
+    rcs = ein18.lattice.layout("rcs")
+    assert rcs.length == pytest.approx(1509.233959, abs=1e-6)  # RCSV6S1, h = 2976
+    kinds = [p.kind.value for p in rcs.placements]
+    assert (kinds.count("Bend"), kinds.count("Quadrupole")) == (320, 344)
+    voltages = [p.element.RFP.voltage for p in rcs.placements if p.kind.value == "RFCavity"]
+    assert voltages == pytest.approx([1.120036e6 / 8] * 8)
+    # A bend's own field where its design has a field offset (DG), which Bmad's MAD-X writer gets wrong.
+    lines = {
+        "ltr": (FOLDER / "einlattices_ltr/LTR/LTR_full_80.bmad", ("ltr_dip03", "ltr_dip04")),
+        "rte": (FOLDER / "einlattices/RTE/rte80_261210.lat.bmad", ("el_sep01", "el_sep02")),
+    }
+    for branch, (file, bends) in lines.items():
+        text = file.read_text()
+        for name in bends:
+            [offset] = re.findall(rf"(?im)^\s*{name}\[DG\]\s*=\s*([-+.\dE]+)", text)[-1:]
+            bend = ein18.lattice.placement(name, branch=branch)
+            given = bend.element.BendP.angle_ref / bend.length + float(offset)
+            assert bend.element.MagneticMultipoleP.Kn0 == pytest.approx(given, rel=1e-9), name
+    machine = load_machine(MACHINE_18)
+    assert machine.ramps["rcs"].rf.by == "energy" and machine.ramps["rcs"].energy.extraction == 18e9
+    problems = [p.split(":")[1].strip() for p in check_machine(MACHINE_18)]
+    assert problems == ["prj/pre-q1166"]
+
+
+@needs_18
+def test_the_18gev_beam_lands_matched_and_leaves_on_the_rtes_axis(ein18):
+    """Into the RCS matched but for 61 mm of dispersion (35 mm at 9 GeV: a question to the designers), and out
+    along the RTE on its axis past the septa, starting off it as the kickers leave it."""
+    pytest.importorskip("xtrack")
+    from eicvibe.engines import engine, machine_optics, route_optics
+    from eicvibe.engines.match import mismatch
+    from eicvibe.importers.matching import _left
+
+    xsuite, machine = engine("xsuite"), load_machine(MACHINE_18)
+    lattice = machine.lattice
+    rcs, whole = lattice.layout("rcs"), machine_optics(xsuite, lattice)
+    [direct] = [r for r in machine.routes if r.name == "direct"]
+    [fork] = [f for f in lattice.forks if f.to_branch == rcs.id]
+    beam = route_optics(xsuite, lattice, direct)
+    at, own = beam.at(lattice.layout("ltr").placements[-1].id), whole[rcs.id].at(fork.to_occurrence)
+    for p in "xy":
+        assert mismatch(*(getattr(o, f"{k}_{p}") for o in (at, own) for k in ("beta", "alpha"))) < 1.001
+    assert _left(at, own)[0] == pytest.approx(0.061, abs=1e-3)
+    rte = whole[lattice.layout("rte").id]
+    line = lattice.layout("rte").placements
+    past, end = (lattice.placement(n, branch="rte").index for n in ("el_sep02", "esr_il_sep02"))
+    assert end - past > 100 and max(abs(rte.at(p.id).x) for p in line[past : end + 1]) < 5e-6

@@ -75,7 +75,17 @@ from .parameters import (
     strength_parameter,
 )
 from .reference import ZERO_PHASE, BranchReference, branch_reference, cavity_gain, rf_voltage
-from .routes import Route, Segment, route_length, route_placements, route_problems, route_through
+from .routes import (
+    DESIGN,
+    Route,
+    Segment,
+    mode_of,
+    own_mode,
+    route_length,
+    route_placements,
+    route_problems,
+    route_through,
+)
 from .topology import BranchLayout, ForkEdge, PlacedElement, Topology
 
 __all__ = [
@@ -84,8 +94,11 @@ __all__ = [
     "branch_reference",
     "cavity_gain",
     "rf_voltage",
+    "DESIGN",
     "Route",
     "Segment",
+    "mode_of",
+    "own_mode",
     "route_length",
     "route_placements",
     "route_problems",

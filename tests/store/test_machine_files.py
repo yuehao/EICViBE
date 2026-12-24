@@ -409,3 +409,48 @@ def test_supplies_take_transfer_functions_and_limits_in_place(folder):
         set_supplies(folder, {}, {(corrector.key, "x"): ("quadrupole-10-turns", (-1.0, 1.0))})
     with pytest.raises(FileError, match="no transfer function 'missing'"):
         set_supplies(folder, {}, {(string.key, None): ("missing", (0.0, 1.0))})
+
+
+def test_a_route_may_be_run_in_an_operating_mode(folder):
+    from eicvibe.store import mode_names, mode_values, update_settings
+    from eicvibe.store.machine import write_routes
+
+    def problems():
+        return [p for p in check_machine(folder) if p.startswith("settings: ")]
+
+    route = {"branches": ["injection", "ring", "extraction"], "mode": "hot"}
+    text = write_routes(folder, {"transfer": route, "fill": ["injection", "ring"]}).read_text()
+    assert "transfer: {branches: [injection, ring, extraction], mode: hot}" in text
+    assert {r.name: r.mode for r in load_machine(folder).routes} == {"transfer": "hot", "fill": None}
+    assert problems() == ["settings: route transfer is run in mode hot, which has no settings/hot.yaml"]
+    lattice = load_lattice(folder)
+    with pytest.raises(ValueError, match="no operating mode hot in .*modes: none"):
+        mode_values(folder, "hot", lattice)
+
+    ring, k1 = lattice.layout("ring").placements, "MagneticMultipoleP.Kn1"
+    qf, qd = ([p.id for p in ring if p.definition.name == name] for name in ("QF", "QD"))  # two strings
+
+    def write(ids, value, description):
+        write_settings(folder, "hot", [Setting(i, k1, value) for i in ids], lattice, description)
+
+    write(qf, 0.41, "QF up.")
+    assert mode_names(folder) == ["hot"] and problems() == []
+    assert mode_values(folder, "hot", lattice) == {(i, k1): 0.41 for i in qf}
+    assert mode_values(folder, None, lattice) == {}
+    # A tool puts its values in beside what people wrote, comments and all.
+    path = folder / "settings" / "hot.yaml"
+    path.write_text(path.read_text().replace("0.41}", "0.41}   # measured", 1))
+    down = [Setting(i, k1, -0.39) for i in qd]
+    update_settings(folder, "hot", down, lattice, "unused", source={"path": "x.bmad"})
+    assert mode_values(folder, "hot", lattice) == {(i, k1): 0.41 for i in qf} | {(i, k1): -0.39 for i in qd}
+    text = path.read_text()
+    assert "# measured" in text and "QF up." in text and "x.bmad" in text and "unused" not in text
+    # What the supplies cannot give, as for the design: magnets of a string apart, or the wrong polarity.
+    write(qf[:1], 0.42, "One of a string.")
+    [problem] = problems()
+    assert problem.startswith("settings: hot: ") and "but a string carries one current" in problem
+    write(qf, -0.41, "QF turned round.")
+    assert problems() and all("for its value in this mode, beyond" in p for p in problems())
+    # The name `design` means the lattice's own settings.
+    path.rename(folder / "settings" / "design.yaml")
+    assert any(p.startswith("settings: design: the name means the lattice's own") for p in problems())

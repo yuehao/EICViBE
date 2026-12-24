@@ -429,3 +429,36 @@ def test_a_line_laid_out_off_the_rings_orbit_starts_its_optics_on_its_axis():
     assert max(abs(x) for o, x in zip(line.occurrences, line.x, strict=True) if o in past) < 1e-12
     route = route_optics(ENGINE, lattice, route_through(lattice, "out", ["ring", "line"]))
     assert max(abs(x) for o, x in zip(route.occurrences, route.x, strict=True) if o in past) < 1e-12
+
+
+def test_a_line_whose_design_beam_comes_in_off_its_axis_says_where():
+    """The RTE of the EIN's 18 GeV ring: the kicked beam crosses the septum off the line's axis, and the
+    septum's own field, a little more than its curvature's, brings it on. The line's start gives the
+    orbit (ParticleP), and its optics start there, from the fork and in a route alike."""
+    from eicvibe.domain.lattice import LatticeBuilder, SequentialIds, route_through
+    from eicvibe.engines import route_optics
+    from eicvibe.engines.model import entry_orbit
+
+    b = LatticeBuilder("ext", ids=SequentialIds())
+    reference = {"species_ref": "electron", "pc_ref": 1e9}
+    b.define("BEG", "BeginningEle", ReferenceP=reference)
+    b.define("QF", "Quadrupole", length=0.5, MagneticMultipoleP={"Kn1": 1.2})
+    b.define("QD", "Quadrupole", length=0.5, MagneticMultipoleP={"Kn1": -1.2})
+    b.define("D", "Drift", length=2.0)
+    b.define("EXT", "Marker")
+    b.define("OFF", "Patch", PatchP={"x_offset": 0.03, "y_rot": 0.002})
+    b.define("SEP", "Bend", length=2.0, BendP={"angle_ref": 0.02}, MagneticMultipoleP={"Kn0": 0.01 + 2.5e-4})
+    # 0.25e-3 /m over 2 m: 0.5 mrad toward -x, taken from a beam 0.5 mm inside with 0.5 mrad out.
+    start = {"x": 0.03 - 5e-4, "px": 0.002 + 5e-4}
+    b.define("BEG2", "BeginningEle", ReferenceP=reference, ParticleP=start)
+    b.add_branch("ring", "periodic", ["BEG", "QF", "D", "QD", "D", "EXT"])
+    b.add_branch("line", "linac", ["BEG2", "OFF", "SEP", "QF", "D", "QD", "D"])
+    b.connect_extraction("ring", "line", at="EXT_1")
+    lattice = b.build()
+
+    assert entry_orbit(lattice, "line") == {**start, "y": 0.0, "py": 0.0}
+    past = {p.id for p in lattice.layout("line").placements[3:]}  # from QF on
+    line = machine_optics(ENGINE, lattice)[lattice.layout("line").id]
+    route = route_optics(ENGINE, lattice, route_through(lattice, "out", ["ring", "line"]))
+    for found in (line, route):
+        assert max(abs(x) for o, x in zip(found.occurrences, found.x, strict=True) if o in past) < 5e-6

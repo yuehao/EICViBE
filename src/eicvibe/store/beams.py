@@ -13,6 +13,7 @@ rather than a Gaussian matched to the branch's initial optics.
 """
 
 import hashlib
+import os
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -55,6 +56,37 @@ class DeliveredBeam:
         return p
 
 
+def with_optics(particles: np.ndarray, optics: Any) -> np.ndarray:
+    """``particles`` (``[n, 6]``) carried to other optics (beta, alpha and dispersion in both planes, a
+    TwissP): for a branch whose design starts from another beam than the one there is.
+
+    Each particle's motion about the dispersion's orbit is mapped linearly from the bunch's own beta and
+    alpha to those of ``optics``, with no phase advance, and its part that goes with delta becomes the
+    dispersion of ``optics``. The centre, the emittances, the tails and the longitudinal coordinates stay.
+    """
+    p = np.array(particles, dtype=float)
+    centre = p.mean(axis=0)
+    p -= centre
+    delta = p[:, 5].copy()
+    spread = float(delta @ delta)
+    for i, plane in ((0, "a"), (2, "b")):
+        fitted = p[:, i : i + 2].T @ delta / spread if spread else np.zeros(2)
+        u, v = (p[:, i : i + 2] - np.outer(delta, fitted)).T
+        uu, uv, vv = np.mean(u * u), np.mean(u * v), np.mean(v * v)
+        emittance = np.sqrt(uu * vv - uv * uv)
+        if not emittance > 0:
+            raise ValueError(f"the particles have no emittance in plane {plane}: their optics are undefined")
+        beta, alpha = uu / emittance, -uv / emittance
+        new_beta, new_alpha = (float(getattr(optics, f"{k}_{plane}")) for k in ("beta", "alpha"))
+        axis = "xy"[i // 2]
+        dispersion = [float(getattr(optics, f"{k}_{axis}") or 0.0) for k in ("eta", "etap")]
+        p[:, i] = np.sqrt(new_beta / beta) * u + dispersion[0] * delta
+        p[:, i + 1] = (
+            (alpha - new_alpha) / np.sqrt(beta * new_beta) * u + np.sqrt(beta / new_beta) * v
+        ) + dispersion[1] * delta
+    return p + centre
+
+
 def write_beam(folder: Path, beam: DeliveredBeam) -> list[Path]:
     """Write a delivered beam into a machine folder; returns the files written."""
     directory = Path(folder) / BEAMS_DIR
@@ -94,6 +126,9 @@ def read_beams(folder: Path) -> dict[str, DeliveredBeam]:
     return beams
 
 
-def file_source(path: Path, **notes: Any) -> dict[str, Any]:
-    """Where a beam came from: a file and its SHA-256, with notes."""
-    return {"path": str(path), "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest(), **notes}
+def file_source(path: Path, folder: Path | None = None, **notes: Any) -> dict[str, Any]:
+    """Where something in a machine folder came from: a file and its SHA-256, with notes. Its path is
+    relative to ``folder``, the machine's, so that the record holds wherever the two are copied."""
+    path = Path(path)
+    named = Path(os.path.relpath(path.resolve(), Path(folder).resolve())) if folder is not None else path
+    return {"path": named.as_posix(), "sha256": hashlib.sha256(path.read_bytes()).hexdigest(), **notes}

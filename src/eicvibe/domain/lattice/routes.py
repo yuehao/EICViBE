@@ -29,6 +29,11 @@ elements are passed more than once. A ring the beam is *accelerated* in
 ramp with the beam, so the optics go on unchanged, and the beam's angles and
 momentum spread shrink as the momentum grows (adiabatic damping).
 
+A route may be run with an operating mode's settings (``mode``: the machine folder's
+``settings/<mode>.yaml``) in place of the lattice's own, where one line serves two routes with
+different strengths. It is then the route's own: whoever follows the route takes it, unless told
+another (:func:`mode_of`).
+
 The EIN's BAR route, for example, is ``ltr, itl, bar, etl, ltr, rcs, rte``: the
 LTR to its fork to the ITL; the ITL; the BAR from the septum round to its fork
 to the ETL; the ETL; the LTR again, from where the ETL lands to its fork to the
@@ -36,13 +41,16 @@ RCS; once round the RCS (one turn) and on to its extraction; and the RTE.
 """
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 
 from pydantic import Field
 
 from ._base import DomainModel
 from .model import ForkDirection, ForkSide, Lattice, PlacedElement
 from .reference import branch_reference
+
+#: Asked for as a mode: the lattice's own settings, whatever mode a route has.
+DESIGN = "design"
 
 
 class Segment(DomainModel):
@@ -69,6 +77,9 @@ class Route(DomainModel):
         (),
         description="Ids of rings the beam is accelerated in: it leaves them at the next branch's momentum",
     )
+    mode: str | None = Field(
+        None, description="The operating mode whose settings the route is run with; none: the lattice's own"
+    )
 
     def turns_in(self, branch: str) -> int:
         """Full turns round ``branch`` (an id) before going on."""
@@ -82,12 +93,14 @@ def route_through(
     stored: Sequence[str] = (),
     turns: Mapping[str, int] | None = None,
     accelerated: Sequence[str] = (),
+    mode: str | None = None,
 ) -> Route:
     """The route through ``branches`` (names or ids, in beam order), joined at their forks.
 
     ``stored`` names the rings the beam is stored in before it leaves them; ``turns`` the full
     turns it goes round a ring (by name or id) before going on; ``accelerated`` the rings it is
-    accelerated in, which it leaves at the next branch's momentum.
+    accelerated in, which it leaves at the next branch's momentum; ``mode`` the operating mode it is
+    run with.
     """
     if not branches:
         raise ValueError(f"route {name}: no branches")
@@ -176,6 +189,7 @@ def route_through(
         stored=tuple(kept),
         turns=tuple(turning.items()),
         accelerated=tuple(speeding),
+        mode=mode,
     )
     seen: set[str] = set()
     for _, placed, _ in route_placements(lattice, route):
@@ -185,6 +199,23 @@ def route_through(
             )
         seen.add(placed.id)
     return route
+
+
+def own_mode(lattice: Lattice, routes: Iterable[Route], branches: Iterable[str]) -> str | None:
+    """The operating mode ``branches`` (names or ids) are run with, by the routes that pass all of them:
+    their mode where they have the same one, else None, the lattice's own settings (no route passes them,
+    or one line serves routes of different modes)."""
+    wanted = {lattice.layout(b).id for b in branches}
+    modes = {r.mode for r in routes if wanted <= {s.branch for s in r.segments}}
+    return next(iter(modes)) if len(modes) == 1 else None
+
+
+def mode_of(asked: str | None, own: str | None) -> str | None:
+    """The operating mode to use: the one ``asked`` for (:data:`DESIGN`: the lattice's own settings,
+    None), or where none is, a route's or branch's ``own``."""
+    if not asked:
+        return own
+    return None if asked == DESIGN else asked
 
 
 def route_placements(lattice: Lattice, route: Route) -> list[tuple[int, PlacedElement, float]]:

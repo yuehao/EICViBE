@@ -23,6 +23,9 @@ cover that no rule gives keep their placeholders.
 What people put in the power file since is kept, and reported: a circuit whose transfer function is
 measured, or a service's, stays as it is, and so do limits that are neither the ones a folder starts
 with (:func:`~.machine.describe`) nor the databases' (unless asked for the databases': ``limits``).
+
+Each transfer function and limit says which row it is from (``from``, ``limits_from``), its database a
+source of the machine folder's ``sources.yaml`` under the recipe's name for it (ADR 0024).
 """
 
 import fnmatch
@@ -40,8 +43,9 @@ from eicvibe.domain.machine.power import (
 )
 from eicvibe.engines.convert import reference
 from eicvibe.store import FileError, Machine, edited, load_machine
-from eicvibe.store.device_files import power_entries, set_supplies
+from eicvibe.store.device_files import CircuitSetting, power_entries, set_supplies
 from eicvibe.store.recipe import IMPORT_FILE, MagnetRule, Recipe, designs_folder, read_recipe
+from eicvibe.store.sources import take_from
 
 from .machine import describe
 from .magnet_tables import (
@@ -73,6 +77,8 @@ class Assignment:
     transfer: str
     limits: tuple[float, float]
     why: str
+    limits_from: str | None = None
+    """The database's record that gives them; None where they are assumed."""
 
 
 @dataclass(frozen=True)
@@ -103,6 +109,8 @@ class MagnetPlan:
     circuits the databases know that keep it, and their limits."""
     limits: list[str] = field(default_factory=list)
     """Limits people set that stay, each with what the databases give: in words."""
+    databases: dict[str, Path] = field(default_factory=dict)
+    """The workbooks, by the recipe's names."""
 
 
 def magnet_plan(machine: Machine, recipe: Recipe, *, limits: bool = False) -> MagnetPlan:
@@ -114,7 +122,10 @@ def magnet_plan(machine: Machine, recipe: Recipe, *, limits: bool = False) -> Ma
         raise ValueError("the import recipe has no magnets")
     chooser = _Chooser(machine.lattice, designs_folder(machine.folder, recipe), recipe)
     entries, library = power_entries(machine.folder)
-    plan = MagnetPlan(measured={name: [] for name, source in library.items() if source in _MEASURED})
+    plan = MagnetPlan(
+        measured={name: [] for name, source in library.items() if source in _MEASURED},
+        databases=chooser.workbooks,
+    )
     lattice = machine.lattice
     first = {  # the limits a folder starts with
         (s.key, c.plane): tuple(c.limits) for s in describe(lattice, recipe).supplies for c in s.circuits
@@ -127,7 +138,7 @@ def magnet_plan(machine: Machine, recipe: Recipe, *, limits: bool = False) -> Ma
                 if chooser.covers(placed) and supply.key not in plan.left:
                     plan.left.append(supply.key)
                 continue
-            rule, design = choice
+            rule, database, design = choice
             name = _template(rule.transfer, design)
             where = supply.key if circuit.plane is None else f"{supply.key} {circuit.plane}"
             have = entries[supply.key, circuit.plane]
@@ -135,14 +146,14 @@ def magnet_plan(machine: Machine, recipe: Recipe, *, limits: bool = False) -> Ma
                 plan.measured.setdefault(have.transfer or f"{where}'s own", []).append(where)
                 continue
             if name not in plan.transfers:
-                plan.transfers[name] = (_transfer(design), design.note)
+                plan.transfers[name] = (_transfer(design, f"{database}#{design.record}"), design.note)
             transfer = plan.transfers[name][0]
             ours = max(_current(lattice, m, transfer) for m in circuit.magnets)
             theirs = _theirs(rule, design, lattice, placed)
             branch = lattice.branch(placed.branch_id).name
             if theirs is not None:
                 plan.checks.append(Check(f"{branch}/{placed.name}", ours, theirs, design.name))
-            maximum, why = chooser.maximum(rule, design), _template(rule.why, design)
+            (maximum, limits_from), why = chooser.maximum(rule, database, design), _template(rule.why, design)
             if maximum is None:
                 maximum = 2.0 * max(ours, theirs or 0.0)
                 why = "twice its design current" if ours else "twice its designers' current"
@@ -154,8 +165,8 @@ def magnet_plan(machine: Machine, recipe: Recipe, *, limits: bool = False) -> Ma
                     f"{where}: [{have.limits[0]:g}, {have.limits[1]:g}] A; the databases give "
                     f"[{given[0]:g}, {given[1]:g}] ({why})"
                 )
-                given, why = have.limits, "as the power file has them"
-            plan.assignments.append(Assignment(supply.key, circuit.plane, name, given, why))
+                given, why, limits_from = have.limits, "as the power file has them", have.limits_from
+            plan.assignments.append(Assignment(supply.key, circuit.plane, name, given, why, limits_from))
     return plan
 
 
@@ -163,15 +174,18 @@ def apply_magnets(
     folder: str | Path, recipe: Recipe | None = None, *, limits: bool = False
 ) -> tuple[Path, MagnetPlan]:
     """Give a machine folder's supplies the transfer functions and limits its recipe's databases give,
-    in its power file, in place (nothing else changes; what people measured or set is kept:
-    :func:`magnet_plan`). Returns the file and the plan."""
+    in its power file, in place, and name the databases in its sources file (nothing else changes; what
+    people measured or set is kept: :func:`magnet_plan`). Returns the power file and the plan."""
     folder = Path(folder)
     recipe = recipe or read_recipe(folder)
     plan = magnet_plan(load_machine(folder), recipe, limits=limits)
     transfers = {name: given for name, given in plan.transfers.items() if name not in plan.measured}
-    circuits = {(a.supply, a.plane): (a.transfer, a.limits) for a in plan.assignments}
+    circuits = {
+        (a.supply, a.plane): CircuitSetting(a.transfer, a.limits, a.limits_from) for a in plan.assignments
+    }
     with edited(folder) as draft:
         path = set_supplies(draft, transfers, circuits).relative_to(draft)
+        take_from(draft, plan.databases, home=folder)
     return folder / path, plan
 
 
@@ -179,7 +193,8 @@ def magnets_report(plan: MagnetPlan) -> list[str]:
     lines = [f"{len(plan.assignments)} circuits, {len(plan.transfers)} transfer functions"]
     for name, (transfer, note) in plan.transfers.items():
         if name not in plan.measured:
-            lines.append(f"  {name}: {transfer.coefficients[1]:.6g} {transfer.field_unit}/A ({note})")
+            per_ampere = f"{transfer.coefficients[1]:.6g} {transfer.field_unit}/A"
+            lines.append(f"  {name}: {per_ampere} ({note}; {transfer.origin})")
     differ = [c for c in plan.checks if c.difference > 2e-3]
     lines.append(
         f"design currents against the databases': {len(plan.checks) - len(differ)} agree to 2e-3, "
@@ -204,10 +219,12 @@ class _Chooser:
         self.lattice = lattice
         self.rules = recipe.magnets.rules
         self.rows: dict[str, list[MagnetDesign]] = {}
+        self.workbooks: dict[str, Path] = {}
         for key, database in recipe.magnets.databases.items():
             path = designs / database.workbook
             if not path.is_file():
                 raise FileError(path, f"no such workbook; {IMPORT_FILE} gives it as magnets database {key}")
+            self.workbooks[key] = path
             options = database.model_extra or {}
             self.rows[key] = READERS[database.layout](path, **options)
         self.in_order: dict[int, dict[str, MagnetDesign]] = {}
@@ -233,7 +250,8 @@ class _Chooser:
             for rule in self.rules
         )
 
-    def choose(self, placed: PlacedElement, parameter: str) -> tuple[MagnetRule, MagnetDesign] | None:
+    def choose(self, placed: PlacedElement, parameter: str) -> tuple[MagnetRule, str, MagnetDesign] | None:
+        """The rule that gives a magnet its row, the row's database and the row."""
         for k, rule in enumerate(self.rules):
             if _database(rule) not in self.rows or not _selects(rule, self.lattice, placed):
                 continue
@@ -244,13 +262,13 @@ class _Chooser:
                 value = design_value(placed, parameter)
                 if not math.isclose(abs(value), abs(design.field), rel_tol=SAME_FIELD):
                     continue
-                return rule, design
+                return rule, rule.in_order.database, design
             for pattern in rule.rows:
                 design = self._row(
                     pattern.replace("{NAME}", placed.name.upper()).replace("{name}", placed.name)
                 )
                 if design is not None:
-                    return rule, design
+                    return rule, pattern.partition("/")[0], design
         return None
 
     def _row(self, where: str) -> MagnetDesign | None:
@@ -259,20 +277,27 @@ class _Chooser:
             (m for m in self.rows.get(database, []) if fnmatch.fnmatch(m.name.upper(), pattern.upper())), None
         )
 
-    def maximum(self, rule: MagnetRule, design: MagnetDesign) -> float | None:
+    def maximum(
+        self, rule: MagnetRule, database: str, design: MagnetDesign
+    ) -> tuple[float | None, str | None]:
+        """The most current a magnet's supply takes, and the record that gives it."""
+        if rule.maximum in ("maximum", "current"):
+            most, record = design.maximum, design.rated_in
+            if rule.maximum == "current":
+                most, record = design.current, design.record
+            return most, f"{database}#{record}" if most is not None else None
         if rule.maximum is None:
-            return None
-        if rule.maximum == "maximum":
-            return design.maximum
-        if rule.maximum == "current":
-            return design.current
+            return None, None
         database, _, pattern = rule.maximum.largest_current.partition("/")
-        currents = [
-            m.current
+        rows = [
+            m
             for m in self.rows.get(database, [])
             if m.current is not None and fnmatch.fnmatch(m.name.upper(), pattern.upper())
         ]
-        return max(currents, default=None)
+        if not rows:
+            return None, None
+        largest = max(rows, key=lambda m: m.current)
+        return largest.current, f"{database}#{largest.record}"
 
 
 def _database(rule: MagnetRule) -> str:
@@ -310,12 +335,13 @@ def _template(text: str, design: MagnetDesign) -> str:
     )
 
 
-def _transfer(design: MagnetDesign) -> PolynomialTransfer:
+def _transfer(design: MagnetDesign, origin: str) -> PolynomialTransfer:
     return PolynomialTransfer(
         coefficients=(0.0, design.per_ampere),
         field_unit=_UNITS[design.kind],
         integrated=design.integrated,
         source=CalibrationSource.DESIGN,
+        origin=origin,
     )
 
 

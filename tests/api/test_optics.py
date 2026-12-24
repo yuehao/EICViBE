@@ -145,3 +145,36 @@ def test_optics_in_an_operating_mode_of_a_machine_folder(tmp_path):
     (folder / "settings" / "stronger.yaml").unlink()
     assert http.get(f"/api/v1/lattices/{digest}").json()["modes"] == []
     assert http.get(path, params={"mode": "stronger"}).status_code == 404
+
+
+def test_a_route_has_its_own_modes_optics_unless_another_is_asked_for(tmp_path):
+    from eicvibe.api.demo import demo_lattice
+    from eicvibe.store import Setting, write_machine, write_settings
+    from eicvibe.store.machine import write_routes
+
+    lattice, folder = demo_lattice(), tmp_path / "demo"
+    write_machine(folder, lattice)
+    out = {"branches": ["injection", "ring", "extraction"], "mode": "hot"}
+    write_routes(folder, {"transfer": out, "fill": ["injection", "ring"]})
+    quad = next(p for p in lattice.layout("ring").placements if p.kind.value == "Quadrupole").id
+    write_settings(folder, "hot", [Setting(quad, "MagneticMultipoleP.Kn1", 0.42)], lattice, "one up")
+    with TestClient(create_app(Catalog([folder]), static_dir=None)) as client:
+        digest = digest_of(client)
+        summary = client.get(f"/api/v1/lattices/{digest}").json()
+        assert {r["name"]: r["mode"] for r in summary["routes"]} == {"transfer": "hot", "fill": None}
+        # The extraction line is on that route only; the ring on both.
+        assert {b["name"]: b["mode"] for b in summary["branches"]} == {
+            "injection": None,
+            "ring": None,
+            "extraction": "hot",
+        }
+
+        def asked(view, **params):
+            url = f"/api/v1/lattices/{digest}/branches/{view}/optics"
+            body = client.get(url, params={"engine": "xsuite", "fidelity": "fast"} | params).json()
+            return body["mode"], body["values"]["beta_x"][-1]
+
+        own, hot, design = (asked("route:transfer", **p) for p in ({}, {"mode": "hot"}, {"mode": "design"}))
+        assert own == hot and (own[0], design[0]) == ("hot", None) and own[1] != design[1]
+        extraction = next(b["id"] for b in summary["branches"] if b["name"] == "extraction")
+        assert asked(extraction)[0] == "hot" and asked("route:fill")[0] is None

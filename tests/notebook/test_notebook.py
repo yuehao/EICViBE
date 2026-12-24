@@ -61,6 +61,33 @@ def test_optics_of_a_ring_a_line_from_its_fork_and_a_route_in_an_operating_mode(
         ev.optics(m, "route:nowhere", engine="xsuite")
 
 
+def test_a_route_run_in_a_mode_has_its_settings_everywhere_in_a_notebook(folder, tmp_path):
+    import shutil
+
+    shutil.copytree(folder, copy := tmp_path / "machine")
+    routes = (copy / "routes.yaml").read_text()
+    whole = "transfer: [injection, ring, extraction]"
+    assert whole in routes
+    moded = "transfer: {branches: [injection, ring, extraction], mode: stronger}"
+    (copy / "routes.yaml").write_text(routes.replace(whole, moded))
+    m, k1 = ev.machine(copy), "MagneticMultipoleP.Kn1"
+    qf = m.lattice.placement("QF_1", branch="ring").id
+    own, design = (ev.optics(m, "route:transfer", engine="xsuite", mode=mode) for mode in (None, "design"))
+    assert own.beta_x == ev.optics(m, "route:transfer", engine="xsuite", mode="stronger").beta_x
+    assert own.beta_x != design.beta_x
+    # The extraction line, on that route alone, starts from its optics; the ring, on both routes, does not.
+    line = [ev.optics(m, "extraction", engine="xsuite", mode=mode).beta_x for mode in (None, "stronger")]
+    assert line[0] == line[1] and ev.optics(m, "ring", engine="xsuite").beta_x[0] != own.beta_x[0]
+    assert "transfer (mode stronger)" in to_text(m)
+    view = ev.OpticsView(m, "route:transfer", result=own)
+    assert ("route:transfer", "xsuite", "standard", "stronger") in view._computed
+    # A run or a session takes the mode's values of its own branches, and no others: QF_1 is the ring's.
+    with ev.session(m, "extraction", engine="xsuite") as session:
+        assert len(session.orbit(ev.OrbitRequest()).x) == len(m.lattice.layout("extraction").placements)
+        with pytest.raises(ev.UnsupportedRequest, match="not in this branch"):
+            session.update({(qf, k1): 0.42})
+
+
 def test_tables_name_the_occurrences_and_a_machine_lists_its_branches(folder):
     m = ev.machine(folder)
     with ev.session(m, "ring", engine="xsuite") as session:

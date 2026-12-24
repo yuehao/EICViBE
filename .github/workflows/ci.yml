@@ -1,0 +1,71 @@
+# What a machine without Julia, MAD-X design files or a GPU can check: the Python tests with Xsuite, the
+# style, and the web client's types and tests. Tests that need more (TrackPad, the EIN's design files)
+# skip themselves, so run the whole suite where those are before relying on them: `uv run pytest`.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  UV_NO_DEFAULT_GROUPS: "1"
+
+jobs:
+  style:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      - run: uvx ruff@0.17.8 check src tests
+      - run: uvx ruff@0.17.8 format --check src tests
+
+  python:
+    name: python (${{ matrix.part }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: machine files
+            tests: tests/domain tests/store tests/geometry tests/diagnostics tests/importers tests/ai
+          - part: engines and operations
+            tests: tests/engines tests/operations
+          - part: virtual machine
+            tests: tests/virtual
+          - part: servers and notebooks
+            tests: tests/va tests/api tests/notebook
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          enable-cache: true
+      - run: uv sync --locked --group test
+      - run: uv run --no-sync pytest ${{ matrix.tests }}
+
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - run: npm ci
+      - run: npm test
+      - run: npm run build

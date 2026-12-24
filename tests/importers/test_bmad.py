@@ -8,6 +8,7 @@ from eicvibe.importers import import_madx
 from eicvibe.importers.bmad import (
     BmadElement,
     BmadUnavailable,
+    _bend_fields,
     _pitch_signs,
     _readouts,
     bmad_to_madx,
@@ -47,6 +48,27 @@ def test_monitors_come_back_and_the_patch_pitch_its_sign():
     assert [n.code for n in notes] == ["bmad-readout", "bmad-split-readout", "bmad-patch-pitch"]
 
 
+def test_a_bend_with_a_field_offset_gets_its_whole_field():
+    """Bmad's DG: MAD-X's K0 is the bend's whole dipole field, and the writer gives 2 DG (the EIN's 18 GeV
+    LTR, whose last two dipoles it would all but switch off)."""
+    written = (
+        "LTR_DIP03: sbend, l =  0.8, angle = -0.152,\n     e1 = -0.076, e2 = -0.076, k0 = -3.6E-004;\n"
+        "LTR_DIP02: sbend, l =  0.8, angle = 0.152,\n     e1 = 0.076, e2 = 0.076;\n"
+        "Q: quadrupole, l = 0.3, k1 = 1.0;\n"
+    )
+    bends = {"LTR_DIP03": (-0.19, -1.8e-4), "LTR_DIP02": (0.19, 0.0)}
+    notes = []
+    text = _bend_fields(written, bends, notes)
+    k0 = float(re.search(r"k0 = ([-+0-9.eE]+);", text)[1])
+    assert k0 == pytest.approx(-0.19018, rel=1e-12)
+    assert text.replace(repr(k0), "-3.6E-004") == written  # nothing else changed
+    assert [n.code for n in notes] == ["bmad-bend-field"]
+    whole = written.replace("-3.6E-004", "-1.9018E-001")  # a writer that gives the whole field
+    assert _bend_fields(whole, bends, notes := []) == whole and not notes
+    with pytest.raises(RuntimeError, match="LTR_DIP03"):
+        _bend_fields(written, {}, [])
+
+
 LINE = """beginning[e_tot] = 0.75e9
 beginning[beta_a] = 10
 beginning[beta_b] = 10
@@ -57,9 +79,10 @@ q1: quadrupole, l = 0.3, k1 = 1.5, &
     superimpose, ref = p1, offset = 0.5, ref_origin = beginning, ele_origin = beginning
 m1: monitor, l = 0.1, superimpose, ref = p1, offset = 1.95, ref_origin = beginning, ele_origin = beginning
 mid: marker, superimpose, ref = p1, offset = 2.0, ref_origin = beginning
+b1: sbend, l = 0.5, angle = 0.05, dg = 0.0004
 pat: patch, x_offset = 0.01, x_pitch = 0.002
 d2: drift, l = 1
-line1: line = (p1, pat, d2)
+line1: line = (p1, b1, pat, d2)
 use, line1
 """
 
@@ -84,6 +107,7 @@ def test_a_converted_line_keeps_its_names_and_bpms_and_goes_where_bmad_goes(tool
         "bmad-readout",
         "bmad-split-readout",
         "bmad-patch-pitch",
+        "bmad-bend-field",
     }
     imported = import_madx(conversion.madx, kind="linac", name="line", workdir=tmp_path).lattice
     kinds = {p.name: p.kind.value for p in imported.layout(imported.branches[0].name).placements}
@@ -98,6 +122,7 @@ def test_a_converted_line_keeps_its_names_and_bpms_and_goes_where_bmad_goes(tool
         madx.use(sequence="lat")
         twiss, survey = madx.twiss(betx=10, bety=10), madx.survey()
         ours = [twiss["x"][-1], twiss["px"][-1], survey["x"][-1], survey["z"][-1], survey["theta"][-1]]
-    assert end["orbit.vec.2"] == pytest.approx(-0.002)  # x_pitch = +2 mrad: the beam leaves at -2 mrad
+    # x_pitch = +2 mrad turns the beam to -2 mrad, and the bend's extra 0.0004 / m over 0.5 m by -0.2 mrad.
+    assert end["orbit.vec.2"] == pytest.approx(-0.0022, abs=1e-6)
     # The codes' drifts part by 4e-9 m after a metre at 2 mrad (third order in the angle).
     assert ours == pytest.approx([end[c] for c in columns], abs=1e-8)

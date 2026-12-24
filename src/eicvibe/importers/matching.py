@@ -10,11 +10,12 @@ after an occurrence) to where it leaves it (or an occurrence's exit). It starts 
   axis past its patches (an accumulator's beam leaves on the ring's optics, whatever came in);
 - or another stretch's optics at a point (``start``).
 
-It ends with another stretch's optics at a point (two paths that must meet with the same beam), or
-with the periodic optics of the ring its route enters next, where it lands (all of them, or those
-named). Beta inside a stretch with ``limit`` stays below the limit's factor times its design peak
-along its route (or its floor). Where a stretch's target leaves out the dispersion, what is left of it
-is reported: the dispersion and its slope against the ring's, and their invariant H.
+It ends with another stretch's optics at a point (two paths that must meet with the same beam), with
+the periodic optics of the ring its route enters next, where it lands (all of them, or those named),
+or with given ones (``optics``: an interface that lines beyond it are matched to). Beta inside a
+stretch with ``limit`` stays below the limit's factor times its design peak along its route (or its
+floor). Where a stretch's target leaves out the dispersion, what is left of it is reported: the
+dispersion and its slope against the ring's, and their invariant H.
 
 A step may first change the lattice (``elements``: a change the steps before it did not see, such as a
 drift lengthened); its stretches may then have to end with the optics they had before the change
@@ -210,6 +211,8 @@ class _Context:
                     "lattice (`elements`)"
                 )
             targets = dict(kept[spec.name])
+        elif spec.target is not None and spec.target.optics is not None:
+            targets = dict(spec.target.optics)
         elif spec.target is not None:
             landing = self.landing(spec)
             targets = {q: getattr(landing, q) for q in spec.target.periodic or PERIODIC}

@@ -40,6 +40,7 @@ from pydantic import Field, model_validator
 from ..lattice import SPECIES, ElementKind, Lattice, PlacedElement, branch_reference, parameter_info
 from ..lattice._base import DomainModel, Id, Label, Real
 from ..lattice.conventions import rigidity_from_P
+from .sources import SourceRef
 
 
 class CalibrationSource(StrEnum):
@@ -57,6 +58,7 @@ class _Transfer(DomainModel):
     field_unit: str = Field(description="Unit of the field, e.g. T, T/m; T m, T for integrated fields")
     integrated: bool = Field(False, description="The field integrated over the magnet length")
     source: CalibrationSource = CalibrationSource.PLACEHOLDER
+    origin: SourceRef | None = Field(None, description="Where it is recorded, outside the folder (ADR 0024)")
 
 
 class PolynomialTransfer(_Transfer):
@@ -315,8 +317,10 @@ def string_problems(
     limits: tuple[float, float],
     services: dict[str, TransferService] | None = None,
     tolerance: float = 1e-6,
+    values: Mapping[tuple[str, str], float] | None = None,
 ) -> list[str]:
-    """Magnets of a string that need different currents for their design values.
+    """Magnets of a string that need different currents for their design values (or ``values``, an
+    operating mode's, where it gives theirs).
 
     One current drives a string, so its magnets reach their design values
     together only if their transfer functions and design values agree.
@@ -324,13 +328,9 @@ def string_problems(
     currents = []
     for magnet in circuit.magnets:
         placed = lattice.placement(magnet.occurrences[0])
+        value, _ = _wanted(placed, magnet.parameter, values)
         try:
-            currents.append(
-                (
-                    placed.name,
-                    magnet_current(lattice, magnet, design_value(placed, magnet.parameter), limits, services),
-                )
-            )
+            currents.append((placed.name, magnet_current(lattice, magnet, value, limits, services)))
         except (ValueError, LookupError) as error:
             return [f"{circuit.name}: {placed.name}: {error}"]
     low, high = min(c for _, c in currents), max(c for _, c in currents)
@@ -348,8 +348,10 @@ def limit_problems(
     circuit: PowerCircuit,
     limits: tuple[float, float],
     services: dict[str, TransferService] | None = None,
+    values: Mapping[tuple[str, str], float] | None = None,
 ) -> list[str]:
-    """Magnets of a circuit whose design values need a current beyond its supply's ``limits``.
+    """Magnets of a circuit whose design values (or ``values``, an operating mode's, where it gives
+    theirs) need a current beyond its supply's ``limits``.
 
     A supply cannot drive its magnets past its limits (its rating), so a design that needs more is one
     the machine cannot run (ADR 0014).
@@ -359,7 +361,7 @@ def limit_problems(
     margin = 1e-9 * max(abs(low), abs(high), 1.0)
     for magnet in circuit.magnets:
         placed = lattice.placement(magnet.occurrences[0])
-        value = design_value(placed, magnet.parameter)
+        value, which = _wanted(placed, magnet.parameter, values)
         try:
             current = magnet_current(lattice, magnet, value, (-1e12, 1e12), services)
         except (ValueError, LookupError) as error:
@@ -367,10 +369,19 @@ def limit_problems(
             continue
         if not low - margin <= current <= high + margin:
             problems.append(
-                f"{circuit.name}: {placed.name} needs {current:.4g} A for its design value, beyond its "
+                f"{circuit.name}: {placed.name} needs {current:.4g} A for its {which}, beyond its "
                 f"supply's limits [{low:g}, {high:g}]"
             )
     return problems
+
+
+def _wanted(
+    placed: PlacedElement, parameter: str, values: Mapping[tuple[str, str], float] | None
+) -> tuple[float, str]:
+    """The value a magnet's parameter is to have, and what it is: a mode's (``values``) or the design's."""
+    if values and (placed.id, parameter) in values:
+        return values[(placed.id, parameter)], "value in this mode"
+    return design_value(placed, parameter), "design value"
 
 
 def _integrated(parameter: str) -> bool:

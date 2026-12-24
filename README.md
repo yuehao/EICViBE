@@ -49,10 +49,11 @@ package itself holds no machine's facts.
 | `lattice/` | one file per branch |
 | `naming.yaml`, `devices/` | names, power supplies, diagnostics (a BPM's acquisitions are in `devices/diagnostics.yaml`) |
 | `settings/<mode>.yaml` | the settings of each operating mode |
-| `routes.yaml` | the paths a beam takes through the branches |
+| `routes.yaml` | the paths a beam takes through the branches, and the operating mode a path has, if any |
 | `ramps/`, `pulses/`, `beams/` | energy ramps, pulsed kickers with their injection and extraction programs, beams |
 | `tasks/` | commissioning tasks, one simulation each |
 | `import.yaml` | the import recipe: which design file makes which branch, and what the design files leave out |
+| `sources.yaml` | where the engineering data are recorded, outside the folder: workbooks, documents, tools, and each component's records in them |
 | `build/` | generated; do not edit |
 
 ```sh
@@ -60,9 +61,19 @@ uv run eicvibe import FOLDER            # import the design files by import.yaml
 uv run eicvibe check FOLDER             # load the folder and report problems
 uv run eicvibe build FOLDER             # check, then write build/
 uv run eicvibe pulses FOLDER --solve    # find the kicks of the pulse programs
+uv run eicvibe sources FOLDER           # what each source gives, and which numbers have none
 ```
 
-Running `import` again shows what the design files would change; it writes only with `--write`.
+Running `import` again shows what the design files would change; it writes only with `--write` (the lattice)
+or `--modes` (the operating modes the recipe takes from design files).
+
+A route with a `mode` is always shown and run with that mode's settings, unless you choose another;
+`design` means the lattice's own settings.
+
+The folder keeps the engineering numbers the beam or a check needs, each with a reference to where it is
+recorded, and links to the rest. A source can also be an engineering tool: `eicvibe sources FOLDER --ask NAME`
+runs it, as your computer's `~/.config/eicvibe/tools.yaml` says how, and compares its numbers with the
+folder's ([ADR 0024](docs/adr/0024-linked-engineering-data.md)).
 
 ## The viewer
 
@@ -110,6 +121,7 @@ Accounts are managed from the console while the server runs:
 ```sh
 uv run eicvibe-va add-user va-state alice --role physicist   # viewer, physicist, operator or admin; prints a password
 uv run eicvibe-va token va-state alice                       # a token for the notebook client
+uv run eicvibe-va tokens va-state alice                      # their tokens; `revoke va-state alice ID` takes one back
 uv run eicvibe-va log va-state --limit 20                    # the latest changes
 ```
 
@@ -190,6 +202,10 @@ uv run pytest
 (cd web && npm test)
 ```
 
+GitHub runs what needs neither TrackPad nor the EIN's design files on every push to `main` and every
+pull request ([.github/workflows/ci.yml](.github/workflows/ci.yml)); the tests that do need them skip
+themselves there, so run the whole suite here too.
+
 ## Design
 
 The decisions behind EICViBE are recorded one subject each in [docs/adr/](docs/adr/). Good places to
@@ -205,3 +221,4 @@ start:
 | Notebooks | [0016](docs/adr/0016-notebooks.md) |
 | Pulsed injection and extraction | [0019](docs/adr/0019-pulsed-injection-and-extraction.md) |
 | Commissioning tasks | [0021](docs/adr/0021-commissioning-tasks.md) |
+| Engineering data: sources, links, tools | [0024](docs/adr/0024-linked-engineering-data.md) |

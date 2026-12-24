@@ -69,6 +69,11 @@ class BranchSummary(_Model):
     placed_by: str | None = Field(description="Fork occurrence that places this branch on the floor")
     bounds: Bounds
     reference: Reference | None = Field(description="Reference particle at the branch start, if given")
+    mode: str | None = Field(
+        None,
+        description="The operating mode its optics are in unless another is asked for: the one of every "
+        "route through it, where they have the same; none: the lattice's own settings",
+    )
 
 
 class ForkSummary(_Model):
@@ -147,6 +152,11 @@ class RouteSummary(_Model):
     segments: list[RouteSegment]
     length: float
     problems: list[str] = Field(description="What keeps it from being one pass, e.g. an energy change")
+    mode: str | None = Field(
+        None,
+        description="The operating mode it is run with, so its optics are in it unless another is asked "
+        "for; none: the lattice's own settings",
+    )
 
 
 class Column(_Model):
@@ -224,6 +234,19 @@ class Channel(_Model):
     observable: str | None = Field(description="Beam quantity a measurement reads")
 
 
+class Record(_Model):
+    """Where a number or a component's data are recorded, outside the machine folder (ADR 0024)."""
+
+    source: str = Field(description="The machine folder's name for the source")
+    title: str
+    record: str | None = Field(description="Where in it: a sheet and row, a page, a part number")
+    url: str | None = Field(description="The record's web address, or the source's")
+    document: str | None = Field(None, description="Its number in a document system")
+    owner: str | None = None
+    revision: str | None = None
+    read: str | None = Field(None, description="The day the folder's numbers were last taken from it")
+
+
 class Transfer(_Model):
     """A magnet's transfer function, from its supply's current to its field."""
 
@@ -234,6 +257,9 @@ class Transfer(_Model):
     integrated: bool = Field(description="Field integrated over the magnet")
     source: str = Field(
         description="placeholder, design (the magnet's coil and aperture, ADR 0014) or measured"
+    )
+    recorded: Record | None = Field(
+        None, description="Where it is recorded; null where the folder does not say"
     )
 
 
@@ -251,6 +277,9 @@ class Power(_Model):
     transfer: Transfer | None = Field(description="This magnet's transfer function")
     design_current: float | None = Field(description="Current giving this magnet its design value")
     limits: list[float] | None = Field(None, description="The supply's limits, in its engineering unit")
+    limits_recorded: Record | None = Field(
+        None, description="Where the limits are recorded; null where they are assumed"
+    )
     beyond: bool = Field(
         False,
         description="The design current is beyond the supply's limits: its supply cannot run it (ADR 0014)",
@@ -291,6 +320,7 @@ class OccurrenceDetail(_Model):
     entrance: Pose
     exit: Pose
     devices: list[Device]
+    records: list[Record] = Field([], description="Its engineering records, kept elsewhere (ADR 0024)")
 
 
 class EngineInfo(_Model):
@@ -512,6 +542,9 @@ class AiStatus(_Model):
     model: str | None
     where: str | None = Field(description="Where the questions go: 'on this server', 'by OpenAI', ...")
     reason: str
+    refusal: str | None = Field(
+        None, description="Why this caller may not ask (a cloud model's owner pays for each question)"
+    )
 
 
 class AskRequest(_Model):
@@ -524,6 +557,7 @@ class AskRequest(_Model):
     occurrence: str | None = Field(None, description="The selected occurrence's id")
     engine: str | None = Field(None, description="The Optics tab's engine, for the optics already computed")
     fidelity: str | None = None
+    mode: str | None = Field(None, description="Its operating mode, as the optics are asked for")
     run: str | None = Field(None, description="The run the Orbit or Check tab shows")
     machine: str | None = Field(None, description="The virtual accelerator's machine chosen")
 

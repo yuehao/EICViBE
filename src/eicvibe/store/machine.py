@@ -16,6 +16,7 @@
     ramps/<name>.yaml, .csv   a ring's ramp: its energy and RF programs (ADR 0013)
     pulses/<name>.yaml        a ring's pulsed kickers: its injection and extraction (ADR 0019)
     import.yaml               how the lattice files are made from the design files (ADR 0020)
+    sources.yaml              where the engineering data are recorded, outside the folder (ADR 0024)
     tasks/<name>.yaml         commissioning tasks: one simulation each, as a script runs it (ADR 0021)
     measurements/             reserved: the magnetic measurement database
     build/                    written by ``eicvibe build``; never edited
@@ -26,16 +27,16 @@ files, every time, so an edit counts as soon as it is saved.
 
 import hashlib
 import json
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
 from typing import Any
 
-from eicvibe.domain.lattice import ElementKind, Lattice, Route, design_values, route_through
+from eicvibe.domain.lattice import DESIGN, ElementKind, Lattice, Route, design_values, route_through
 from eicvibe.domain.machine import MachineDescription, MachineRegistry, assemble_registry
 from eicvibe.domain.machine.pulses import RingPulses, pulse_problems
-from eicvibe.domain.machine.ramps import RampProfile, ramp_problems
+from eicvibe.domain.machine.ramps import RampProfile, ramp_problems, ramp_rf_problems
 
 from .beams import BEAMS_DIR, DeliveredBeam, read_beams
 from .device_files import References, read_devices, write_devices
@@ -51,6 +52,7 @@ from .lattice_files import (
 )
 from .pulses import PULSES_DIR, read_pulses
 from .ramps import RAMPS_DIR, read_ramps
+from .sources import Sources, read_sources, source_problems
 from .yamlio import FileError, block, flow, mapping, read_yaml, write_yaml
 
 MACHINE_FILE = "machine.yaml"
@@ -70,6 +72,7 @@ validates them and `eicvibe build` writes build/ (never edit build/).
   beams/, ramps/            beams delivered at branch starts; rings' ramps (energy and RF programs)
   pulses/                   rings' pulsed kickers: their injection and extraction programs
   import.yaml               how the lattice files are made from the design files (`eicvibe import`)
+  sources.yaml              where the engineering data are recorded, outside the folder (`eicvibe sources`)
   tasks/                    commissioning tasks, one simulation each (`eicvibe-virtual task`)
   measurements/             reserved: magnetic measurements"""
 
@@ -102,6 +105,8 @@ class Machine:
     """Rings' ramps (ramps/), by name (ADR 0013)."""
     pulses: dict[str, RingPulses] = field(default_factory=dict)
     """Rings' pulsed kickers (pulses/), by name (ADR 0019)."""
+    sources: Sources = field(default_factory=Sources)
+    """Where its engineering data are recorded, outside the folder (sources.yaml, ADR 0024)."""
 
 
 ROUTES_FILE = "routes.yaml"
@@ -114,6 +119,7 @@ leaves it (an accumulator) says so: {branches: [...], stored: [ring]}; it leaves
 ring's own periodic optics. turns: {ring: n} goes round a ring n full turns before going on to
 its fork (a synchrotron's beam, shown once round before it is extracted); accelerated: [ring]
 leaves a ring at the next branch's momentum (the ring ramps the beam, its optics unchanged).
+mode: a route run with an operating mode's settings (settings/<mode>.yaml) in place of the lattice's.
 """
 
 
@@ -126,8 +132,9 @@ def read_routes_file(path: Path, lattice: Lattice) -> tuple[Route, ...]:
     """The routes in a routes file; none without the file.
 
     A route is ``name: [branch, ...]``, or ``name: {branches: [...], stored: [ring, ...],
-    turns: {ring: n}, accelerated: [ring, ...]}`` for one whose beam is stored in rings it leaves
-    (an accumulator), goes round a ring n turns before going on, or is accelerated in a ring.
+    turns: {ring: n}, accelerated: [ring, ...], mode: <mode>}`` for one whose beam is stored in rings
+    it leaves (an accumulator), goes round a ring n turns before going on, is accelerated in a ring, or
+    is run with an operating mode's settings.
     """
     path = Path(path)
     if not path.is_file():
@@ -138,10 +145,11 @@ def read_routes_file(path: Path, lattice: Lattice) -> tuple[Route, ...]:
         raise FileError(path, "needs a mapping 'routes' of route names to lists of branch names")
     routes = []
     for name, entry in entries.items():
-        stored, turns, accelerated = [], {}, []
+        stored, turns, accelerated, mode = [], {}, [], None
         if isinstance(entry, dict):
             branches, stored = entry.get("branches"), entry.get("stored") or []
             turns, accelerated = entry.get("turns") or {}, entry.get("accelerated") or []
+            mode = str(entry["mode"]) if entry.get("mode") else None
             if not isinstance(stored, list) or not isinstance(accelerated, list):
                 raise FileError(
                     path, f"route {name}: give the rings it stores or accelerates the beam in as lists"
@@ -161,6 +169,7 @@ def read_routes_file(path: Path, lattice: Lattice) -> tuple[Route, ...]:
                     [str(r) for r in stored],
                     {str(r): int(n) for r, n in turns.items()},
                     [str(r) for r in accelerated],
+                    None if mode == DESIGN else mode,
                 )  # fmt: skip
             )
         except (KeyError, ValueError) as error:
@@ -178,7 +187,7 @@ def write_routes(folder: Path, routes: dict[str, list[str] | dict]) -> Path | No
 
 def write_routes_file(path: Path, routes: dict[str, list[str] | dict]) -> Path:
     """Write a routes file: ``name: [branch, ...]``, or ``{branches: [...], stored: [...], turns:
-    {...}, accelerated: [...]}`` (only what a route has)."""
+    {...}, accelerated: [...], mode: ...}`` (only what a route has)."""
 
     def entry(route):
         if not isinstance(route, dict):
@@ -190,6 +199,8 @@ def write_routes_file(path: Path, routes: dict[str, list[str] | dict]) -> Path:
             out["turns"] = dict(route["turns"])
         if route.get("accelerated"):
             out["accelerated"] = list(route["accelerated"])
+        if route.get("mode"):
+            out["mode"] = route["mode"]
         return flow(out)
 
     body = mapping([("routes", mapping((name, entry(route)) for name, route in routes.items()))])
@@ -239,7 +250,8 @@ def load_machine(folder: Path) -> Machine:
     if unknown := sorted({p.branch for p in pulses.values()} - {b.name for b in lattice.branches}):
         raise FileError(folder / PULSES_DIR, f"pulses of no branch of the lattice: {', '.join(unknown)}")
     source = dict(index.get("source") or {})
-    return Machine(folder, lattice, description, registry, source, routes, beams, ramps, pulses)
+    sources = read_sources(folder, lattice)
+    return Machine(folder, lattice, description, registry, source, routes, beams, ramps, pulses, sources)
 
 
 def write_machine(
@@ -290,6 +302,31 @@ def write_settings(
     return write_yaml(
         Path(folder) / SETTINGS_DIR / f"{name}.yaml", data, _SETTINGS_HEADER.format(description=description)
     )
+
+
+def update_settings(
+    folder: Path,
+    name: str,
+    settings: list[Setting],
+    lattice: Lattice,
+    description: str,
+    source: Mapping[str, Any] | None = None,
+) -> Path:
+    """Put ``settings`` into an operating mode's file, a new one with ``description``; the other values
+    and the comments people wrote in it stay. ``source``: where they come from, kept in the file."""
+    path = Path(folder) / SETTINGS_DIR / f"{name}.yaml"
+    if not path.is_file():
+        write_settings(folder, name, settings, lattice, description)
+    data = read_yaml(path) or mapping()
+    if data.get("settings") is None:
+        data["settings"] = mapping()
+    refs = References(lattice)
+    for setting in settings:
+        values = data["settings"].setdefault(refs.ref[setting.occurrence], flow({}))
+        values[setting.parameter] = setting.value
+    if source:
+        data["source"] = _yaml_tree(source)
+    return write_yaml(path, data)
 
 
 def set_design(
@@ -385,6 +422,28 @@ def read_settings(folder: Path, name: str, lattice: Lattice) -> list[Setting]:
     ]
 
 
+def mode_names(folder: Path) -> list[str]:
+    """A machine folder's operating modes: its settings/<mode>.yaml files."""
+    return sorted(p.stem for p in (Path(folder) / SETTINGS_DIR).glob("*.yaml"))
+
+
+def mode_values(
+    folder: Path, mode: str | None, lattice: Lattice, branches: Iterable[str] | None = None
+) -> dict[tuple[str, str], float]:
+    """An operating mode's settings, by (occurrence id, parameter); none for no mode (the lattice's own).
+    With ``branches`` (names or ids), only theirs: what a run of those branches takes. A ValueError where
+    the folder has no such mode."""
+    if mode is None:
+        return {}
+    if mode not in (modes := mode_names(folder)):
+        raise ValueError(f"no operating mode {mode} in {folder} (modes: {', '.join(modes) or 'none'})")
+    values = {(s.occurrence, s.parameter): s.value for s in read_settings(folder, mode, lattice)}
+    if branches is None:
+        return values
+    inside = {lattice.layout(b).id for b in branches}
+    return {k: v for k, v in values.items() if lattice.placement(k[0]).branch_id in inside}
+
+
 def source_files(folder: Path) -> list[Path]:
     """Every file people edit in a machine folder, in a stable order: not build/, nor what is hidden (a git
     repository's own files, .gitignore, .DS_Store)."""
@@ -402,14 +461,20 @@ def check_machine(folder: Path) -> list[str]:
     problems = [f"lattice: {d}" for d in machine.lattice.diagnose()]
     problems += [f"registry: {p}" for p in machine.registry.check_against(machine.lattice)]
     problems += [f"power: {p}" for p in machine.registry.power_problems(machine.lattice)]
-    problems += [f"ramps: {p}" for r in machine.ramps.values() for p in ramp_problems(r, machine.lattice)]
+    for ramp in machine.ramps.values():
+        found = ramp_problems(ramp, machine.lattice)
+        if ramp.branch in {b.name for b in machine.lattice.branches}:
+            found += ramp_rf_problems(ramp, machine.lattice, machine.registry)
+        problems += [f"ramps: {p}" for p in found]
     problems += [
         f"pulses: {p}"
         for pulses in machine.pulses.values()
         for p in pulse_problems(pulses, machine.lattice, machine.routes)
     ]
+    problems += [f"settings: {p}" for p in mode_problems(folder, machine)]
     problems += [f"import: {p}" for p in recipe_problems(folder, machine.lattice)]
     problems += [f"tasks: {p}" for p in task_problems(folder, machine)]
+    problems += [f"sources: {p}" for p in source_problems(folder, machine)]
     stale = [c for c in update_names(folder, machine, write=False) if c.startswith("eic ")]
     if stale:
         problems.append(
@@ -417,6 +482,26 @@ def check_machine(folder: Path) -> list[str]:
             f"(`eicvibe build` updates them), e.g. {stale[0]}"
         )
     return problems
+
+
+def mode_problems(folder: Path, machine: Machine) -> list[str]:
+    """What is wrong with a folder's operating modes: a file that is not one, values its supplies cannot
+    give, or a mode a route is run with that the folder does not have."""
+    problems = []
+    for mode in mode_names(folder):
+        if mode == DESIGN:
+            problems.append(f"{mode}: the name means the lattice's own settings; give the mode another")
+        try:
+            values = mode_values(folder, mode, machine.lattice)
+        except FileError as error:
+            problems.append(str(error))
+            continue
+        problems += [f"{mode}: {p}" for p in machine.registry.power_problems(machine.lattice, values=values)]
+    return problems + [
+        f"route {r.name} is run in mode {r.mode}, which has no {SETTINGS_DIR}/{r.mode}.yaml"
+        for r in machine.routes
+        if r.mode is not None and r.mode not in mode_names(folder)
+    ]
 
 
 def task_problems(folder: Path, machine: Machine) -> list[str]:
@@ -432,10 +517,7 @@ def task_problems(folder: Path, machine: Machine) -> list[str]:
         except FileError as error:
             problems.append(str(error))
             continue
-        named = [*(task.path.branches if task.path else ()), *([task.ring] if task.ring else [])]
-        named += list(task.injection.path) if task.injection else []
-        named += [task.extraction.into] if task.extraction else []
-        problems += [f"{name}: no branch {b}" for b in dict.fromkeys(named) if b not in branches]
+        problems += [f"{name}: no branch {b}" for b in task.branches if b not in branches]
         if task.beam.delivered and task.beam.delivered not in machine.beams:
             problems.append(f"{name}: no beams/{task.beam.delivered}")
         for which in (task.injection, task.extraction):
@@ -443,6 +525,8 @@ def task_problems(folder: Path, machine: Machine) -> list[str]:
                 problems.append(f"{name}: no pulses/{which.pulses}.yaml")
         if task.ramp and task.ramp not in machine.ramps:
             problems.append(f"{name}: no ramps/{task.ramp}")
+        if task.mode and task.mode != DESIGN and task.mode not in mode_names(folder):
+            problems.append(f"{name}: no {SETTINGS_DIR}/{task.mode}.yaml")
         if task.diagnostics.bpms and not [p for p in problems if p.startswith(f"{name}: no branch")]:
             try:  # what it asks of its BPMs, against what they offer (ADR 0022)
                 task_bpms(task, machine.lattice, machine.description)

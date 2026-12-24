@@ -16,7 +16,8 @@ export interface UrlState {
   range?: SRange;
   /** Element table filter text. */
   q?: string;
-  /** Optics engine and fidelity, and the operating mode whose settings they have (absent: the lattice's). */
+  /** Optics engine and fidelity, and the operating mode whose settings they have, or design: the lattice's
+   * own (absent: the one the branch or route is run with). */
   engine?: string;
   fidelity?: string;
   mode?: string;

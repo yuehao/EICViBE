@@ -184,7 +184,8 @@ def adopt_ids(new, old, renamed: Mapping[tuple[str, str], str] | None = None):
     identity, so devices stay attached and :func:`diff` shows what changed.
     ``renamed`` maps occurrences that only changed name, ``(branch, new name)``
     to the old name: they keep their ids, and so do their elements, and the
-    diff shows the new names.
+    diff shows the new names. A name one occurrence gives up another may take
+    (a line renumbered): the one that takes it is not the old one.
     """
     from .model import Lattice
 
@@ -198,12 +199,14 @@ def adopt_ids(new, old, renamed: Mapping[tuple[str, str], str] | None = None):
             continue
         ids[branch.id] = previous.id
         names = {o.name: o for o in previous.occurrences}
+        given_up = {was for (at, _), was in renamed.items() if at == branch.name}
         for o in branch.occurrences:
-            match = names.get(renamed.get((branch.name, o.name), o.name))
+            was = renamed.get((branch.name, o.name))
+            match = names.get(was) if was else None if o.name in given_up else names.get(o.name)
             if match is None:
                 continue
             ids[o.id] = match.id
-            if (branch.name, o.name) in renamed and o.element not in ids:
+            if was and o.element not in ids and match.element not in ids.values():
                 ids[o.element] = match.element  # its element, renamed with it
     old_components = {c.name: c.id for c in old.shared_components}
     ids |= {c.id: old_components[c.name] for c in new.shared_components if c.name in old_components}

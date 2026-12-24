@@ -4,8 +4,11 @@ import pytest
 
 from eicvibe.api.demo import demo_lattice
 from eicvibe.domain.lattice import (
+    DESIGN,
     LatticeBuilder,
     SequentialIds,
+    mode_of,
+    own_mode,
     route_length,
     route_placements,
     route_problems,
@@ -115,3 +118,17 @@ def test_a_route_goes_round_a_ring_its_turns_and_may_leave_it_accelerated():
         route_through(lattice, "x", ["line", "ring"], accelerated=["ring"])
     with pytest.raises(ValueError, match="whole number"):
         route_through(lattice, "x", ["line", "ring", "hot"], turns={"ring": -1})
+
+
+def test_a_branch_has_its_routes_mode_only_where_they_agree():
+    lattice = demo_lattice()
+    plain = route_through(lattice, "fill", ["injection", "ring"])
+    moded = route_through(lattice, "transfer", ["injection", "ring", "extraction"], mode="hot")
+    assert (plain.mode, moded.mode) == (None, "hot")
+    routes = [plain, moded]
+    assert own_mode(lattice, routes, ["extraction"]) == "hot"  # only the one route goes there
+    assert own_mode(lattice, routes, ["ring"]) is None  # both do: the lattice's own settings
+    assert own_mode(lattice, routes, [lattice.layout("ring").id, "extraction"]) == "hot"  # names or ids
+    assert own_mode(lattice, [], ["ring"]) is None
+    # What is asked for comes first; `design` asks for the lattice's own.
+    assert [mode_of(a, "hot") for a in (None, "", "cold", DESIGN)] == ["hot", "hot", "cold", None]

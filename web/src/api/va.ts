@@ -81,6 +81,7 @@ export const va = {
   logout: () => call<void>("POST", "/logout"),
   changePassword: (old: string, next: string) => call<void>("POST", "/me/password", { old, new: next }),
   tokens: () => call<TokenEntry[]>("GET", "/me/tokens"),
+  revokeToken: (id: string) => call<void>("DELETE", `/me/tokens/${enc(id)}`),
   newToken: (label: string, kind: "api" | "agent" = "api") => call<TokenIssued>("POST", "/me/tokens", { label, kind }),
 
   options: () => call<VaOptions>("GET", "/options"),
@@ -92,7 +93,10 @@ export const va = {
   remove: (id: string) => call<void>("DELETE", `/machines/${enc(id)}`),
   kick: (id: string, x: number, y: number, reason = "") =>
     call<void>("POST", `/machines/${enc(id)}/beam`, { action: "kick", x, y, reason }),
-  inject: (id: string) => call<void>("POST", `/machines/${enc(id)}/beam`, { action: "inject", reason: "" }),
+  /** Inject a bunch: on the ring's injection pulses, added to the stored one, where it has them; else a fresh one. */
+  inject: (id: string, reason = "") => call<void>("POST", `/machines/${enc(id)}/beam`, { action: "inject", reason }),
+  /** Send a ring's stored bunch out on its extraction pulses (ADR 0019). */
+  extract: (id: string, reason = "") => call<void>("POST", `/machines/${enc(id)}/beam`, { action: "extract", reason }),
   /** Ramp a ring as its ramp profile says, from injection to extraction (ADR 0013). */
   ramp: (id: string, reason = "") => call<void>("POST", `/machines/${enc(id)}/beam`, { action: "ramp", reason }),
   /** A ring's ramp: its profile and programs, where the ring is in it, and its run's ramps. */

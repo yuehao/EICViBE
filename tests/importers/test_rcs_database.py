@@ -7,6 +7,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from eicvibe.domain.machine import RampProfile
 from eicvibe.importers.rcs_database import read_rcs_ramp
 from eicvibe.store import read_ramps, write_machine
 from eicvibe.store.cli import main
@@ -47,6 +48,27 @@ def test_the_9gev_ramp_is_the_sheets_waveform_and_rf_table(ramp):
     assert ramp.source["sheets"] == ["9GeV Lat", "RF Ramp 9GeV Lat"] and len(ramp.source["sha256"]) == 64
 
 
+def test_the_18gev_rf_sheet_is_another_ramps_and_read_by_its_energies():
+    """The 80-cell ring's RF sheet was computed for a ring 1421.3 m around, its energy sheet for 1507.0 m."""
+    sheets = {"energy_sheet": "18GeV", "rf_sheet": "RF Ramp 18 GeV", "branch": "rcs", "name": "rcs"}
+    ramp = read_rcs_ramp(FOLDER / DATABASE, **sheets, rf_by="energy")
+    energy, rf = ramp.energy, ramp.rf
+    assert (energy.injection, energy.extraction, energy.rate) == (0.75e9, 18e9, 172.5e9)
+
+    def worst(length):
+        period = length / 299_792_458.0
+        mine = np.array([energy.energy(t / period, period) for t in rf.time])
+        return np.max(np.abs(mine - rf.energy) / mine)
+
+    assert worst(1421.2) < 1e-4 and worst(1507.015) > 0.04
+    # by the energy its voltage is one straight line, 1.12 MV at injection to 129.4 MV
+    assert rf.by == "energy"
+    assert (rf.at(0.0, 0.75e9)[0], rf.at(0.0, 18e9)[0]) == pytest.approx((1.12e6, 129.4e6), rel=1e-3)
+    e, v = np.array(rf.energy), np.array(rf.voltage)
+    line = np.polyfit(e[e > 2e9], v[e > 2e9], 1)
+    assert np.max(np.abs(np.polyval(line, e[e > 2e9]) - v[e > 2e9])) < 10.0
+
+
 def test_another_sheet_must_be_there(ramp):
     with pytest.raises(ValueError, match="no sheet 'RF Ramp 7GeV'"):
         read_rcs_ramp(FOLDER / DATABASE, **(SHEETS | {"rf_sheet": "RF Ramp 7GeV"}), branch="rcs", name="rcs")
@@ -67,4 +89,5 @@ def test_the_ramp_joins_a_machine_folder_and_nothing_else_changes(tmp_path, ramp
     after = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
     assert {p.name for p in set(after) - set(before)} == {"rcs.yaml", "rcs.csv"}
     assert all(after[p] == data for p, data in before.items())
-    assert read_ramps(folder) == {"rcs": ramp}
+    source = ramp.source | {"path": os.path.relpath((FOLDER / DATABASE).resolve(), folder.resolve())}
+    assert read_ramps(folder) == {"rcs": RampProfile(**(ramp.model_dump() | {"source": source}))}

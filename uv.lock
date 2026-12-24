@@ -563,6 +563,12 @@ dev = [
     { name = "httpx2" },
     { name = "pytest" },
 ]
+test = [
+    { name = "cpymad" },
+    { name = "eicvibe", extra = ["notebook", "web", "xsuite"] },
+    { name = "httpx2" },
+    { name = "pytest" },
+]
 
 [package.metadata]
 requires-dist = [
@@ -589,7 +595,14 @@ provides-extras = ["madx", "notebook", "web", "trackpad", "xsuite"]
 [package.metadata.requires-dev]
 dev = [
     { name = "cpymad", specifier = ">=1.19" },
-    { name = "eicvibe", extras = ["web", "xsuite", "trackpad", "notebook"] },
+    { name = "eicvibe", extras = ["trackpad"] },
+    { name = "eicvibe", extras = ["web", "xsuite", "notebook"] },
+    { name = "httpx2", specifier = ">=2.13.1" },
+    { name = "pytest", specifier = ">=9.1.1" },
+]
+test = [
+    { name = "cpymad", specifier = ">=1.19" },
+    { name = "eicvibe", extras = ["web", "xsuite", "notebook"] },
     { name = "httpx2", specifier = ">=2.13.1" },
     { name = "pytest", specifier = ">=9.1.1" },
 ]

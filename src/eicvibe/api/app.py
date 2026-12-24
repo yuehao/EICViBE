@@ -10,6 +10,7 @@ Optics are computed by engine worker processes (:mod:`.optics`), also once
 per revision, engine and fidelity.
 """
 
+import ipaddress
 import os
 from concurrent.futures.process import BrokenProcessPool
 from contextlib import asynccontextmanager
@@ -23,8 +24,9 @@ from pydantic import RootModel
 
 from eicvibe.ai import AiConfig, AiUnavailable
 from eicvibe.engines.contracts import EngineUnavailable, Fidelity, UnsupportedRequest
-from eicvibe.va.api import va_router
+from eicvibe.va.api import caller, va_router
 from eicvibe.va.service import VirtualAccelerator
+from eicvibe.va.store import ANONYMOUS
 
 from . import schemas
 from .assist import AiOff, Assistant, Busy, check_messages, view_facts, view_messages
@@ -67,6 +69,14 @@ def _not_modified(request: Request, etag: str) -> Response | None:
     if etag in request.headers.get("if-none-match", ""):
         return Response(status_code=304, headers={"ETag": etag, "Cache-Control": "no-cache"})
     return None
+
+
+def _same_computer(request: Request) -> bool:
+    """Whether a request comes from the computer the server runs on."""
+    try:
+        return request.client is not None and ipaddress.ip_address(request.client.host).is_loopback
+    except ValueError:
+        return False
 
 
 def create_app(
@@ -162,7 +172,8 @@ def create_app(
         fidelity: Fidelity = Fidelity.STANDARD,
         mode: str | None = Query(
             None,
-            description="An operating mode of the machine (see the summary's modes); none: the lattice's",
+            description="An operating mode of the machine (see the summary's modes), or design: the "
+            "lattice's own settings. By default the branch's or route's own mode (see the summary)",
         ),
     ) -> Response:
         """Optics of one branch: beta functions, dispersion, phase advance, orbit, tunes, chromaticity.
@@ -172,8 +183,6 @@ def create_app(
         a while: TrackPad starts Julia on first use.
         """
         found = revision(digest)
-        if mode is not None and mode not in found.modes:
-            raise HTTPException(404, f"no mode {mode}")
         if branch.startswith("route:"):
             if branch.removeprefix("route:") not in found.views.routes:
                 raise HTTPException(404, f"no {branch}")
@@ -182,6 +191,10 @@ def create_app(
                 found.lattice.layout(branch)
             except KeyError:
                 raise HTTPException(404, f"no branch {branch}") from None
+        try:
+            found.mode(branch, mode)
+        except KeyError as error:
+            raise HTTPException(404, error.args[0]) from None
         try:
             payload = await optics.branch(found, engine, fidelity, branch, mode)
         except UnknownEngine:
@@ -262,10 +275,35 @@ def create_app(
         except BrokenProcessPool:
             raise HTTPException(503, f"the {engine} worker stopped; try again") from None
 
+    def ai_refusal(request: Request) -> HTTPException | None:
+        """Why the caller may not ask the model, or None. A cloud model spends its key's owner's money and
+        sends the machine's data out, so it answers people with an account; a server without accounts (no
+        virtual accelerator), only its own computer. The local model answers whoever sees the viewer."""
+        if (va.ai_config() if va is not None else ai).provider == "local":
+            return None
+        if va is not None:
+            if caller(va, request) is ANONYMOUS:
+                return HTTPException(401, "log in to ask: the AI features here use a cloud model")
+        elif not _same_computer(request):
+            return HTTPException(
+                403, "the AI features here use a cloud model, which only the server's own computer may ask"
+            )
+        return None
+
     @api.get("/ai", response_model=schemas.AiStatus)
-    def ai_status() -> schemas.AiStatus:
-        """The AI features (ADR 0009): whether they are on, which model answers, and whether it does."""
-        return assistant.status()
+    def ai_status(request: Request) -> schemas.AiStatus:
+        """The AI features (ADR 0009): whether they are on, which model answers, whether it does, and
+        whether the caller may ask it."""
+        status, refused = assistant.status(), ai_refusal(request)
+        if not status.enabled or refused is None:
+            return status
+        return status.model_copy(update={"refusal": refused.detail})
+
+    def may_ask(request: Request) -> None:
+        if assistant.model() is None:
+            raise HTTPException(404, "the AI features are turned off on this server")
+        if refused := ai_refusal(request):
+            raise refused
 
     def _streamed(messages, max_tokens: int) -> StreamingResponse:
         try:
@@ -279,10 +317,9 @@ def create_app(
         )
 
     @api.post("/ai/explain-check", response_class=StreamingResponse)
-    def explain_check(body: schemas.ExplainCheck) -> StreamingResponse:
-        """A few sentences on a run's check, from its numbers, written by the local model as it goes."""
-        if assistant.model() is None:
-            raise HTTPException(404, "the AI features are turned off on this server")
+    def explain_check(body: schemas.ExplainCheck, request: Request) -> StreamingResponse:
+        """A few sentences on a run's check, from its numbers, written by the model as it goes."""
+        may_ask(request)
         try:
             check = checks.check(body.run, body.source, body.first, body.turns, body.engine, body.detuning)
         except KeyError:
@@ -292,10 +329,9 @@ def create_app(
         return _streamed(check_messages(check), max_tokens=220)
 
     @api.post("/ai/ask", response_class=StreamingResponse)
-    def ask(body: schemas.AskRequest) -> StreamingResponse:
+    def ask(body: schemas.AskRequest, request: Request) -> StreamingResponse:
         """A short answer about what the viewer shows; the server gathers the facts from its own data."""
-        if assistant.model() is None:
-            raise HTTPException(404, "the AI features are turned off on this server")
+        may_ask(request)
         found = revision(body.digest)
         route = None
         if body.branch.startswith("route:"):
@@ -318,7 +354,7 @@ def create_app(
         if body.engine:
             try:
                 computed = optics.computed(
-                    found, body.engine, Fidelity(body.fidelity or "standard"), body.branch
+                    found, body.engine, Fidelity(body.fidelity or "standard"), body.branch, body.mode
                 )
             except KeyError, ValueError:
                 computed = None

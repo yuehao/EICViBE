@@ -63,6 +63,8 @@ interface Props {
   initialFidelity?: string;
   /** The machine's operating modes, whose settings the optics may have instead of the lattice's. */
   modes?: string[];
+  /** The one the branch or route shown is run with (routes.yaml): its optics have it until another is chosen. */
+  ownMode?: string | null;
   initialMode?: string;
   /** The lattice strip, drawn between the controls and the plot. */
   strip?: ReactNode;
@@ -80,6 +82,9 @@ interface Status {
   loading: boolean;
   error: string | null;
 }
+
+/** Asked for as a mode: the lattice's own settings (the server's name for them). */
+const DESIGN = "design";
 
 const engineName = (name: string) => ENGINE_NAMES[name] ?? name;
 
@@ -121,8 +126,9 @@ export function OpticsView(props: Props) {
   const [engine, setEngine] = useState(props.initialEngine ?? "xsuite");
   const [fidelity, setFidelity] = useState(props.initialFidelity ?? "standard");
   const modes = props.modes ?? [];
-  const [chosenMode, setMode] = useState(props.initialMode ?? "");
-  const mode = modes.includes(chosenMode) ? chosenMode : "";
+  const [chosenMode, setMode] = useState(props.initialMode ?? ""); // empty: whatever is shown has its own
+  const mode = modes.length && (chosenMode === DESIGN || modes.includes(chosenMode)) ? chosenMode : "";
+  const ownMode = props.ownMode ?? DESIGN;
   const [shown, setShown] = useState<Record<string, boolean>>({ beta_x: true, beta_y: true, eta_x: true, eta_y: false });
   const [status, setStatus] = useState<Status>({ key: "", model: null, loading: false, error: null });
   const [elapsed, setElapsed] = useState(0);
@@ -509,11 +515,14 @@ export function OpticsView(props: Props) {
           {modes.length ? (
             <select
               aria-label="Optics settings"
-              value={mode}
-              title="Whose settings the optics have: the lattice's (the design), or an operating mode's (settings/<mode>.yaml)"
-              onChange={(e) => setMode(e.target.value)}
+              value={mode || ownMode}
+              title={
+                "Whose settings the optics have: the lattice's (the design), or an operating mode's (settings/<mode>.yaml)" +
+                (ownMode === DESIGN ? "" : `. This one is run in mode ${ownMode} (routes.yaml)`)
+              }
+              onChange={(e) => setMode(e.target.value === ownMode ? "" : e.target.value)}
             >
-              <option value="">design settings</option>
+              <option value={DESIGN}>design settings</option>
               {modes.map((m) => (
                 <option key={m} value={m}>
                   mode {m}

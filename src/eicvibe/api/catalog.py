@@ -29,9 +29,9 @@ from pathlib import Path
 
 from pydantic import BaseModel
 
-from eicvibe.domain.lattice import Lattice
+from eicvibe.domain.lattice import Lattice, mode_of
 from eicvibe.domain.machine import MachineRegistry
-from eicvibe.store import FileError, is_machine, load_machine, read_settings, source_files
+from eicvibe.store import FileError, is_machine, load_machine, mode_names, mode_values, source_files
 from eicvibe.store.machine import read_index, read_routes_file
 
 from .schemas import SCHEMA_VERSION, LatticeEntry
@@ -110,6 +110,15 @@ class Revision:
     @property
     def lattice(self) -> Lattice:
         return self.views.lattice
+
+    def mode(self, view: str, asked: str | None = None) -> str | None:
+        """The operating mode a branch's or route's optics are in: the one ``asked`` for (``design``: the
+        lattice's own settings), or its own (:func:`~eicvibe.domain.lattice.mode_of`). KeyError for one
+        the machine does not have."""
+        mode = mode_of(asked, self.views.own_mode(view))
+        if mode is not None and mode not in self.modes:
+            raise KeyError(f"no mode {mode}")
+        return mode
 
     def etag(self, key: str) -> str:
         """Validator of the response ``key``, known without building it."""
@@ -201,22 +210,22 @@ def _machine_name(folder: Path) -> str:
 def load_revision(source: _Source) -> Revision:
     if source.machine:
         machine = load_machine(source.lattice)
-        modes = {
-            path.stem: {
-                (s.occurrence, s.parameter): s.value
-                for s in read_settings(source.lattice, path.stem, machine.lattice)
-            }
-            for path in sorted((source.lattice / "settings").glob("*.yaml"))
-        }
+        modes = {m: mode_values(source.lattice, m, machine.lattice) for m in mode_names(source.lattice)}
         # What besides the lattice is in responses: a mode's optics are cached with the revision.
         tagged = (
             machine.registry.model_dump_json()
             + "".join(r.model_dump_json() for r in machine.routes)
             + repr(sorted((mode, sorted(values.items())) for mode, values in modes.items()))
+            + repr(machine.sources)
         )
         registry_tag = hashlib.sha256(tagged.encode()).hexdigest()[:12]
         views = RevisionViews(
-            machine.lattice, machine.registry, source=source.name, routes=machine.routes, modes=tuple(modes)
+            machine.lattice,
+            machine.registry,
+            source=source.name,
+            routes=machine.routes,
+            modes=tuple(modes),
+            sources=machine.sources,
         )
         return Revision(source.name, source.lattice, views, datetime.now(UTC), registry_tag, modes=modes)
     lattice = Lattice.from_json(source.lattice.read_text())

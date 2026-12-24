@@ -44,6 +44,8 @@ Before this ADR nothing modelled this. A virtual ring's `inject` replaced its be
 
    The paper's kicks are written beside them.
 
+**Wherever a ring is started, its pulses come with it** (2026-12-22): the virtual accelerator, `eicvibe-virtual ring` and a notebook's `start_ring` take the folder's pulses for the ring, their route and the beam delivered where it starts from one place (`eicvibe.virtual.ring_transfer`), and settings and errors reach the lines' branches too. `--no-pulses` and `pulses=False` start a matched bunch instead. The viewer's machine menu and the administration page have Inject and Extract for a running ring with those programs.
+
 ## The BAR's kicks
 
 | | BIUFB1 | BIUFB2 | BIUFB3 |

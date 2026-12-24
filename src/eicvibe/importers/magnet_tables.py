@@ -24,7 +24,7 @@ headings that name its magnets, and which supply rates which magnet.
 import fnmatch
 import math
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .xlsx import read_xlsx
@@ -60,7 +60,15 @@ class MagnetDesign:
     aperture: float | None = None
     """m: a quadrupole's or sextupole's bore radius, a dipole's full gap."""
     note: str = ""
-    """Its coil and aperture, and where the numbers come from."""
+    """Its coil and aperture, in words."""
+    record: str = ""
+    """Where the workbook gives them: its sheet, and its row's name."""
+    maximum_record: str = ""
+    """Where the workbook gives ``maximum``, if not in ``record``."""
+
+    @property
+    def rated_in(self) -> str:
+        return self.maximum_record or self.record
 
 
 # -- the LTR-RTE transfer line database ---------------------------------------------------------
@@ -111,10 +119,11 @@ def read_transfer_line_magnets(path: str | Path, *, sheet: str) -> list[MagnetDe
                 energy=emax * GEV if emax is not None else None,
                 length=length * CM if length is not None else None,
                 aperture=aperture,
-                note=f"{note} ({Path(path).name}, {sheet})",
+                note=note,
+                record=f"{sheet}/{name}",
             )
         )
-    return out
+    return _told_apart(out)
 
 
 # -- the preinjector database -------------------------------------------------------------------
@@ -147,7 +156,6 @@ def read_preinjector_magnets(
     ratings = _preinjector_ratings(workbook[supplies], types)
     rows = workbook[sheet]
     out: list[MagnetDesign] = []
-    where = f"({Path(path).name}, {sheet})"
     for row in rows:
         cells = [c.strip() for c in row] + [""] * 12
         if cells[1] == dipole:  # traj length, H aperture, gap, KinE, angle, ... B, ..., turns (ED)
@@ -163,7 +171,9 @@ def read_preinjector_magnets(
                     maximum=_rating(ratings, rated, "dipole"),
                     length=_number(cells[3]) * CM,
                     aperture=gap * CM,
-                    note=f"{turns:g} turns a coil (ED), {gap:g} cm gap {where}",
+                    note=f"{turns:g} turns a coil (ED), {gap:g} cm gap",
+                    record=f"{sheet}/{dipole}",
+                    maximum_record=supplies,
                 )
             )
         elif cells[2] == "quad" and not any(fnmatch.fnmatch(cells[1], pattern) for pattern in skip):
@@ -179,11 +189,13 @@ def read_preinjector_magnets(
                     maximum=_rating(ratings, rated, "quadrupole"),
                     length=length * CM,
                     aperture=radius * CM,
-                    note=f"{turns:g} turns a pole, {radius:g} cm bore radius {where}",
+                    note=f"{turns:g} turns a pole, {radius:g} cm bore radius",
+                    record=f"{sheet}/{cells[1]}",
+                    maximum_record=supplies,
                 )
             )
-    out += _preinjector_solenoids(rows, ratings, rated, where)
-    return out
+    out += _preinjector_solenoids(rows, ratings, rated, sheet, supplies)
+    return _told_apart(out)
 
 
 def _rating(ratings: Mapping[str, float], rated: Mapping[str, str], what: str) -> float | None:
@@ -195,7 +207,7 @@ def _rating(ratings: Mapping[str, float], rated: Mapping[str, str], what: str) -
 
 
 def _preinjector_solenoids(
-    rows, ratings: Mapping[str, float], rated: Mapping[str, str], where: str
+    rows, ratings: Mapping[str, float], rated: Mapping[str, str], sheet: str, supplies: str
 ) -> list[MagnetDesign]:
     out = []
     first = ""
@@ -217,7 +229,9 @@ def _preinjector_solenoids(
                 field=field * GAUSS,
                 maximum=rating,
                 length=length * CM,
-                note=f"{turns:g} turns over {length:g} cm {where}",
+                note=f"{turns:g} turns over {length:g} cm",
+                record=f"{sheet}/{name}",
+                maximum_record=supplies,
             )
         )
     return out
@@ -254,7 +268,7 @@ def read_rcs_magnets(
     quadrupole_turns: float,
     quadrupole_family: str,
     sextupole_family: str,
-    corrector: str,
+    corrector: str | Mapping[str, float | str],
 ) -> list[MagnetDesign]:
     """A synchrotron database's dipole, quadrupole, sextupole and corrector, with their maxima at its
     extraction energy (layout ``rcs``).
@@ -263,10 +277,11 @@ def read_rcs_magnets(
     bending radius (the quadrupole's turns a pole, ``quadrupole_turns``, are in its current formula);
     ``families`` the largest normalized strengths at extraction (K1 of ``quadrupole_family``'s row, K2
     of ``sextupole_family``'s) and the extraction energy; ``magnets`` the sextupole's coil and the
-    corrector's, in the block under the heading ``corrector``.
+    corrector's, in the block under the heading ``corrector``. A block whose numbers are a picture has
+    none to read: then ``corrector`` gives them beside its ``heading``, as ``field`` (T m) and ``current``
+    (A).
     """
     workbook = {title.strip(): rows for title, rows in read_xlsx(path).items()}
-    where = f"({Path(path).name}"
     ramp_rows, magnet_rows, family_rows = workbook[ramp], workbook[magnets], workbook[families]
     extraction = _labelled(ramp_rows, "Ef=", ramp) * GEV
     rigidity = extraction / C_LIGHT  # T m, as the sheets take E/c
@@ -279,8 +294,13 @@ def read_rcs_magnets(
     k2 = _row_value(family_rows, sextupole_family, 4)
     sext_radius = _column(magnet_rows, "Magnet type", "Sextupole", "Inscribed Radius")
     sext_turns = _column(magnet_rows, "Magnet type", "Sextupole", "Number of Turns")
-    corrector_field = _after(magnet_rows, corrector, "Integrated Field Strength (Tm)")
-    corrector_current = _after(magnet_rows, corrector, "Current (A)")
+    if isinstance(corrector, str):
+        heading = corrector
+        corrector_field = _after(magnet_rows, heading, "Integrated Field Strength (Tm)")
+        corrector_current = _after(magnet_rows, heading, "Current (A)")
+    else:
+        heading, corrector_field, corrector_current = (corrector[k] for k in ("heading", "field", "current"))
+        _row_cells(magnet_rows, heading)  # the sheet still has it
     dipole = MU0 * dipole_turns / gap
     quadrupole = 2 * MU0 * quad_turns / radius**2
     sext = 6 * MU0 * sext_turns / sext_radius**3
@@ -299,8 +319,8 @@ def read_rcs_magnets(
             maximum=top["dipole"],
             energy=extraction,
             aperture=gap,
-            note=f"{dipole_turns:g} turns in all, {gap * 100:g} cm gap; its field at "
-            f"{extraction / GEV:g} GeV {where}, {ramp})",
+            note=f"{dipole_turns:g} turns in all, {gap * 100:g} cm gap",
+            record=ramp,
         ),
         MagnetDesign(
             name="RCS quadrupole",
@@ -310,8 +330,10 @@ def read_rcs_magnets(
             maximum=top["quadrupole"],
             energy=extraction,
             aperture=radius,
-            note=f"{quad_turns:g} turns a pole, {radius * 100:g} cm bore radius {where}, {ramp}); "
-            f"K1 {k1:g} at {extraction / GEV:g} GeV at most ({families})",
+            note=f"{quad_turns:g} turns a pole, {radius * 100:g} cm bore radius; "
+            f"K1 {k1:g} at {extraction / GEV:g} GeV at most",
+            record=ramp,
+            maximum_record=f"{families}/{quadrupole_family}",
         ),
         MagnetDesign(
             name="RCS sextupole",
@@ -321,8 +343,10 @@ def read_rcs_magnets(
             maximum=top["sextupole"],
             energy=extraction,
             aperture=sext_radius,
-            note=f"{sext_turns:g} turns a pole, {sext_radius * 100:g} cm bore radius {where}, {magnets}); "
-            f"K2 {k2:g} at {extraction / GEV:g} GeV at most ({families})",
+            note=f"{sext_turns:g} turns a pole, {sext_radius * 100:g} cm bore radius; "
+            f"K2 {k2:g} at {extraction / GEV:g} GeV at most",
+            record=f"{magnets}/Sextupole",
+            maximum_record=f"{families}/{sextupole_family}",
         ),
         MagnetDesign(
             name="RCS corrector",
@@ -332,13 +356,23 @@ def read_rcs_magnets(
             field=corrector_field,
             current=corrector_current,
             maximum=corrector_current,
-            note=f"{corrector_field * 1e3:g} mT m at {corrector_current:g} A, {corrector!r} "
-            f"{where}, {magnets})",
+            note=f"{corrector_field * 1e3:g} mT m at {corrector_current:g} A",
+            record=f"{magnets}/{heading}",
         ),
     ]
 
 
 # -- reading cells ------------------------------------------------------------------------------
+
+
+def _told_apart(designs: list[MagnetDesign]) -> list[MagnetDesign]:
+    """The designs with a record each: the second row of a name is ``sheet/name (2)``."""
+    seen: dict[str, int] = {}
+    out = []
+    for design in designs:
+        n = seen[design.record] = seen.get(design.record, 0) + 1
+        out.append(replace(design, record=f"{design.record} ({n})") if n > 1 else design)
+    return out
 
 
 def _number(text: str) -> float | None:

@@ -361,9 +361,16 @@ def entry_orbit(lattice: Lattice, branch: str, at: str | None = None) -> dict[st
     36.2 mm and 1.75 mrad; the RTE, 15 mm and 3.1 mrad). The ring's extraction kickers put the
     beam there, so a line's optics start on its own axis past the patches. The beam's own
     trajectory, with whatever the kickers are set to, is what tracking shows (ADR 0007).
+
+    A line whose design beam comes in elsewhere says so by the ``ParticleP`` of its
+    BeginningEle: the RTE of the EIN's 18 GeV ring, whose septa steer out what its kickers
+    leave (1 mm, 0.5 mrad).
     """
     placements = lattice.layout(branch).placements
     k = 0 if at is None else next(i for i, p in enumerate(placements) if p.id == at)
+    given = lattice.initial_conditions(branch)
+    if given is not None and given.particle is not None and k <= 1:  # at its start, or just after it
+        return {name: getattr(given.particle, name) for name in ("x", "px", "y", "py")}
     frame = Frame()
     for placed in placements[k:]:
         if placed.length != 0.0:

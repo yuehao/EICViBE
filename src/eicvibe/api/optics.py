@@ -190,10 +190,8 @@ class OpticsService:
         route: str | None = None,
         mode: str | None = None,
     ) -> tuple[Future[MachineOptics], dict]:
-        """The machine's or a route's optics of a revision, in an operating mode's settings or the
-        lattice's, computed once; a failure is tried again."""
-        if mode is not None and mode not in revision.modes:
-            raise KeyError(f"no mode {mode}")
+        """The machine's or a route's optics of a revision, in operating mode ``mode``'s settings or the
+        lattice's (:meth:`~.catalog.Revision.mode`), computed once; a failure is tried again."""
         values = revision.modes[mode] if mode else {}
         worker = self.worker(name)
         if fidelity not in engine(name).capabilities().fidelities:
@@ -226,7 +224,9 @@ class OpticsService:
     def computed(
         self, revision: Revision, name: str, fidelity: Fidelity, branch: str, mode: str | None = None
     ) -> schemas.BranchOptics | None:
-        """A branch's optics if they have been computed already, else None; never starts a computation."""
+        """A branch's optics if they have been computed already, else None; never starts a computation.
+        ``mode`` as in :meth:`branch`."""
+        mode = revision.mode(branch, mode)
         route = branch.removeprefix("route:") if branch.startswith("route:") else None
         with self._lock:
             found = self._machines.get(_key(revision, name, fidelity, route, mode))
@@ -238,7 +238,9 @@ class OpticsService:
     async def branch(
         self, revision: Revision, name: str, fidelity: Fidelity, branch: str, mode: str | None = None
     ) -> Payload:
-        """One branch's optics as a response, waiting for the machine computation without blocking others."""
+        """One branch's optics as a response, waiting for the machine computation without blocking others.
+        ``mode``: an operating mode, ``design`` for the lattice's own settings, or by default its own."""
+        mode = revision.mode(branch, mode)
         route = branch.removeprefix("route:") if branch.startswith("route:") else None
         future, payloads = self.machine(revision, name, fidelity, route, mode)
         machine = await asyncio.wrap_future(future)

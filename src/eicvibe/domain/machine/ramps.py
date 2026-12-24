@@ -11,7 +11,8 @@ designers decided:
   sheet does, not as samples of it;
 - the RF program (:class:`RfProgram`): the cavities' total voltage and the synchronous phase in
   time from the ramp's start, as they computed them (with the radiation loss), interpolated
-  linearly and held at its ends;
+  linearly and held at its ends; or, where they computed it for another ramp of the same beam, by
+  the energy it gives them at (``by: energy``: the EIN's 18 GeV sheets);
 - the injection porch and the flattop.
 
 Energies are total energies (eV). The designers' waveform is in time: their sheet counts it in turns
@@ -33,6 +34,7 @@ from pydantic import Field, model_validator
 
 from ..lattice import SPECIES, ElementKind, Lattice, PlacedElement
 from ..lattice._base import DomainModel, Label, PositiveInt, PositiveReal, Real
+from .registry import MachineRegistry, ParameterBinding
 
 C_LIGHT = 299_792_458.0  # m/s
 
@@ -92,6 +94,18 @@ class EnergyRamp(DomainModel):
         end = 2.0 * (1.0 - self.linear_end / ef) / rate
         return _Shape(a, rate, b, c, a1, n1, linear, end, -rate / end**2, rate / (2.0 * end**3))
 
+    def time(self, energy: float, period: float) -> float:
+        """When (s from the ramp's start) the waveform reaches a total energy (eV), held to the ramp."""
+        shape = self.shape(period)
+        low, high = 0.0, shape.turns
+        for _ in range(60):
+            middle = 0.5 * (low + high)
+            if self._energy(shape, middle) < energy:
+                low = middle
+            else:
+                high = middle
+        return high * period
+
     def turns(self, period: float) -> float:
         """The ramp's length in turns, from its start to the extraction energy."""
         return self.shape(period).turns
@@ -122,8 +136,16 @@ class RfProgram(DomainModel):
     The synchronous phase is from the zero crossing, positive where the bunch gains energy
     (|q| V sin(phi_s) per turn: the energy gain and the radiation loss). Values are interpolated
     linearly between the points and held beyond the ends.
+
+    Read by its energies (``by``), the values are those the table has where its energy is the ramp's,
+    whatever its times: a table computed for another ramp of the same beam (another ring length, another
+    smooth start). The voltage a bucket needs and the radiation loss go by the energy; only the energy
+    gained per turn, a small part of a large voltage, is the other ramp's.
     """
 
+    by: Literal["time", "energy"] = Field(
+        "time", description="What the values are read by: the time from the ramp's start, or the energy"
+    )
     time: tuple[Real, ...] = Field(description="s from the ramp's start")
     voltage: tuple[Real, ...] = Field(description="V, the sum over the cavities")
     phase: tuple[Real, ...] = Field(description="Synchronous phase, rad")
@@ -142,17 +164,25 @@ class RfProgram(DomainModel):
             raise ValueError("RF program: times must increase")
         if any(v < 0 for v in self.voltage):
             raise ValueError("RF program: voltages are not negative")
+        if self.by == "energy":
+            if not self.energy:
+                raise ValueError("an RF program read by its energies needs them")
+            if any(e1 <= e0 for e0, e1 in zip(self.energy, self.energy[1:], strict=False)):
+                raise ValueError("an RF program read by its energies needs them to increase")
         return self
 
-    def at(self, time: float) -> tuple[float, float]:
-        """Total voltage (V) and synchronous phase (rad) at ``time`` (s from the ramp's start)."""
-        times = self.time
-        k = bisect.bisect_right(times, time)
+    def at(self, time: float, energy: float | None = None) -> tuple[float, float]:
+        """Total voltage (V) and synchronous phase (rad) at ``time`` (s from the ramp's start), when the
+        beam's total energy is ``energy`` (eV; a program read by its energies needs it)."""
+        if self.by == "energy" and energy is None:
+            raise ValueError("this RF program is read by its energies: it needs the beam's")
+        at, points = (energy, self.energy) if self.by == "energy" else (time, self.time)
+        k = bisect.bisect_right(points, at)
         if k == 0:
             return self.voltage[0], self.phase[0]
-        if k == len(times):
+        if k == len(points):
             return self.voltage[-1], self.phase[-1]
-        f = (time - times[k - 1]) / (times[k] - times[k - 1])
+        f = (at - points[k - 1]) / (points[k] - points[k - 1])
         return (
             self.voltage[k - 1] + f * (self.voltage[k] - self.voltage[k - 1]),
             self.phase[k - 1] + f * (self.phase[k] - self.phase[k - 1]),
@@ -224,7 +254,7 @@ class RampTiming:
         """The programs at ``time`` (s from the ramp's start): total ``energy`` and momentum ``pc`` (eV),
         total RF ``voltage`` (V), synchronous ``phase`` (rad), and the revolution ``period`` then (s)."""
         energy = self.profile.energy.energy(time / self.unit, self.unit)
-        voltage, phase = self.profile.rf.at(time)
+        voltage, phase = self.profile.rf.at(time, energy)
         return {
             "time": time,
             "energy": energy,
@@ -278,9 +308,44 @@ def ramp_cavities(profile: RampProfile, lattice: Lattice) -> list[PlacedElement]
     return cavities
 
 
+def ramp_voltage(profile: RampProfile, lattice: Lattice) -> tuple[float, float]:
+    """The largest voltage a ramp asks of each of its cavities (V), and when (s from the ramp's start)."""
+    rf = profile.rf
+    top = max(range(len(rf.voltage)), key=lambda k: rf.voltage[k])
+    when = rf.time[top]
+    if rf.by == "energy":
+        when = profile.energy.time(rf.energy[top], lattice.layout(profile.branch).length / C_LIGHT)
+    return rf.voltage[top] / max(len(ramp_cavities(profile, lattice)), 1), when
+
+
+def ramp_rf_problems(profile: RampProfile, lattice: Lattice, registry: MachineRegistry) -> list[str]:
+    """The cavities whose voltage setting does not reach what a ramp asks of them."""
+    asked, when = ramp_voltage(profile, lattice)
+    problems = []
+    for cavity in ramp_cavities(profile, lattice):
+        for channel in registry.channels:
+            binding = channel.binding
+            if not (
+                isinstance(binding, ParameterBinding)
+                and binding.parameter == "RFP.voltage"
+                and {cavity.id, cavity.definition.id} & set(binding.targets)
+                and channel.control_limits
+            ):
+                continue
+            top = channel.control_limits[1]
+            most = binding.calibration.to_model(top) if binding.calibration else top
+            if asked > most * (1 + 1e-9):
+                problems.append(
+                    f"ramp {profile.name}: {cavity.name} needs {asked / 1e6:.4g} MV at {when * 1e3:.4g} ms, "
+                    f"beyond its range (to {most / 1e6:.4g} MV)"
+                )
+    return problems
+
+
 def ramp_problems(profile: RampProfile, lattice: Lattice) -> list[str]:
     """What keeps a ramp from running on its ring: the ring, its cavities, its reference, and whether
-    the RF program covers the energy program and was computed for it."""
+    the RF program covers the energy program and was computed for it (one read by its energies: only that
+    it covers them)."""
     where = f"ramp {profile.name}"
     if profile.branch not in {b.name for b in lattice.branches}:
         return [f"{where}: no branch {profile.branch}"]
@@ -307,6 +372,16 @@ def ramp_problems(profile: RampProfile, lattice: Lattice) -> list[str]:
         turns = profile.energy.turns(period)
     except ValueError as error:
         return [*problems, f"{where}: {error}"]
+    if profile.rf.by == "energy":
+        first, last = profile.rf.energy[0], profile.rf.energy[-1]
+        start, end = profile.energy.injection, profile.energy.extraction
+        if first > start * (1 + 1e-3) or last < end * (1 - 1e-3):
+            problems.append(
+                f"{where}: its RF program, read by its energies, goes from {first / 1e9:.5g} to "
+                f"{last / 1e9:.5g} GeV, not from injection ({start / 1e9:.5g} GeV) to extraction "
+                f"({end / 1e9:.5g} GeV)"
+            )
+        return problems
     if profile.rf.time[-1] < 0.99 * turns * period:
         problems.append(
             f"{where}: its RF program ends at {profile.rf.time[-1] * 1e3:.4g} ms, before the energy "

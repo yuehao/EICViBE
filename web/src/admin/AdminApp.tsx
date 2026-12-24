@@ -330,6 +330,16 @@ function Machines(props: {
                       Kick
                     </button>
                   ) : null}
+                  {control && m.state === "running" && m.pulses?.includes("injection") ? (
+                    <button type="button" title={`Inject a bunch into ${m.target} on its pulses: it adds to the stored one`} onClick={() => act(va.inject(m.id))}>
+                      Inject
+                    </button>
+                  ) : null}
+                  {control && m.state === "running" && m.pulses?.includes("extraction") ? (
+                    <button type="button" title={`Send ${m.target}'s stored bunch out on its extraction pulses`} onClick={() => act(va.extract(m.id))}>
+                      Extract
+                    </button>
+                  ) : null}
                   {m.ramp ? (
                     <button type="button" title={`${m.target}'s ramp ${m.ramp}: where it is, and the control that ramps it`} onClick={() => onOpen(m.id, "ramp")}>
                       Ramp…
@@ -389,6 +399,7 @@ function NewMachineForm({ me, options, onDone, onError }: { me: Me; options: VaO
   });
   const set = (patch: Partial<typeof form>) => setForm((f) => ({ ...f, ...patch }));
   const targets = form.kind === "ring" ? options.rings : options.routes;
+  const ownMode = options.own_modes[`${form.kind}:${form.target}`];
   const submit = (e: FormEvent) => {
     e.preventDefault();
     va.create({
@@ -417,11 +428,11 @@ function NewMachineForm({ me, options, onDone, onError }: { me: Me; options: VaO
       </label>
       <label>
         Tracks{" "}
-        <select value={form.kind} onChange={(e) => set({ kind: e.target.value, target: "" })}>
+        <select value={form.kind} onChange={(e) => set({ kind: e.target.value, target: "", mode: "" })}>
           <option value="ring" disabled={!options.rings.length}>a ring, turn after turn</option>
           <option value="route" disabled={!options.routes.length}>a route, shot after shot</option>
         </select>{" "}
-        <select aria-label="Ring or route" value={form.target} onChange={(e) => set({ target: e.target.value })} required>
+        <select aria-label="Ring or route" value={form.target} onChange={(e) => set({ target: e.target.value, mode: "" })} required>
           <option value="" disabled>
             choose…
           </option>
@@ -450,10 +461,13 @@ function NewMachineForm({ me, options, onDone, onError }: { me: Me; options: VaO
       <label>
         Mode{" "}
         <select value={form.mode} onChange={(e) => set({ mode: e.target.value })}>
-          <option value="">design (the lattice's values)</option>
-          {options.modes.map((m) => (
-            <option key={m}>{m}</option>
-          ))}
+          <option value="">{ownMode ? `${ownMode} (its route's)` : "design (the lattice's values)"}</option>
+          {ownMode ? <option value="design">design (the lattice's values)</option> : null}
+          {options.modes
+            .filter((m) => m !== ownMode)
+            .map((m) => (
+              <option key={m}>{m}</option>
+            ))}
         </select>
       </label>
       <label>
@@ -950,8 +964,19 @@ function Account({ me, onError }: { me: Me; onError(e: unknown): void }) {
       <p className="muted">A notebook writes as you with a token, and the log says so.</p>
       <ul className="plain">
         {tokens.map((t) => (
-          <li key={t.created}>
-            {t.label} <span className="muted">since {time(t.created)}</span>
+          <li key={t.id}>
+            {t.label}{" "}
+            <span className="muted">
+              {t.kind === "agent" ? "an agent's, " : ""}since {time(t.created)}
+            </span>{" "}
+            <button
+              type="button"
+              className="danger"
+              aria-label={`Revoke ${t.label}`}
+              onClick={() => window.confirm(`Revoke ${t.label}? Whatever uses it can no longer write.`) && va.revokeToken(t.id).then(load, onError)}
+            >
+              Revoke
+            </button>
           </li>
         ))}
       </ul>

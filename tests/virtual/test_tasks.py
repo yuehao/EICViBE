@@ -197,3 +197,25 @@ def test_the_folder_check_reads_the_tasks(toy):
     (toy / "tasks" / "odd.yaml").write_text("kind: sometimes\n")
     [problem] = tasks()
     assert "not a commissioning task" in problem
+
+
+def test_a_task_has_its_routes_mode_unless_it_gives_one(toy, tmp_path):
+    from eicvibe.store import check_machine
+    from eicvibe.store.machine import write_routes
+
+    lattice = load_machine(toy).lattice
+    quad = next(p for p in lattice.layout("ext").placements if p.kind is ElementKind.QUADRUPOLE)
+    write_routes(toy, {"ring": {"branches": ["inj", "ring", "ext"], "stored": ["ring"], "mode": "hot"}})
+    k1 = quad.element.MagneticMultipoleP.Kn1
+    write_settings(
+        toy, "hot", [Setting(quad.id, "MagneticMultipoleP.Kn1", 1.5 * k1)], lattice, "the line stronger"
+    )
+    text = SHOTS.replace("beam: {from: fill}", "beam: {particles: 50}")
+    where = {}
+    for name, line in (("own", ""), ("hot", "mode: hot\n"), ("design", "mode: design\n")):
+        (toy / "tasks" / f"{name}.yaml").write_text(text + line)
+        done = run_task(toy, name, tmp_path / "runs")
+        where[name] = done.history.turn_by_turn(0, 3).x.position
+    assert np.array_equal(where["own"], where["hot"]) and not np.array_equal(where["own"], where["design"])
+    (toy / "tasks" / "odd.yaml").write_text(text + "mode: cold\n")
+    assert "tasks: odd: no settings/cold.yaml" in check_machine(toy)

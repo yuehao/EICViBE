@@ -8,8 +8,10 @@ import pytest
 
 pytest.importorskip("xtrack")
 
+from eicvibe.domain.machine import describe_machine  # noqa: E402
 from eicvibe.engines import engine  # noqa: E402
 from eicvibe.engines.contracts import Options  # noqa: E402
+from eicvibe.store import write_beam, write_machine, write_pulses  # noqa: E402
 from eicvibe.store.beams import DeliveredBeam  # noqa: E402
 from eicvibe.virtual import Beam, BpmHistory, RingRun, RingTransfer, fire, pass_through  # noqa: E402
 from eicvibe.virtual.schedule import Schedule  # noqa: E402
@@ -301,3 +303,58 @@ def test_a_ring_extracts_its_stored_bunch_into_the_line_after_it(toy, tmp_path):
     assert abs(extract["x"]) < 0.006 and extract["kicks"] == {"K_2": -0.03, "K_3": 1e-6}
     assert extract["turn"] > 50  # a turn after the command at the earliest: K_3 fires a turn before
     assert (history.turn_by_turn(395, 5).x.intensity == 0).all()  # the ring is empty
+
+
+def test_a_machines_pulsed_ring_runs_so_from_the_command_line_a_notebook_and_the_service(
+    toy, tmp_path, capsys, monkeypatch
+):
+    """Its bunches come down the lines, samples of the beam delivered there, wherever it is started."""
+    monkeypatch.setattr("eicvibe.virtual.ring.default_effects", lambda *_: frozenset())  # it has no RF
+    import eicvibe.notebook as ev
+    from eicvibe.va import Role, User, VirtualAccelerator, load_source
+    from eicvibe.virtual.__main__ import main
+
+    lattice, folder = toy[0], tmp_path / "machine"
+    write_machine(folder, lattice, describe_machine(lattice))
+    write_pulses(folder, pulses())
+    write_beam(folder, delivered(lattice, 1.7e-9))
+    (folder / "routes.yaml").write_text("routes:\n  fill: {branches: [inj, ring, ext], stored: [ring]}\n")
+
+    def injected(run) -> tuple:
+        info = BpmHistory.open(run).info
+        return info.pulses and info.pulses["name"], info.beam.get("injected", {}).get("delivered", {}).get(
+            "charge"
+        )
+
+    [q1] = [p.name for p in lattice.layout("inj").placements if p.name.startswith("Q1")]
+    command = ["ring", str(folder), "--branch", "ring", "--engine", "xsuite", "--fidelity", "fast"]
+    command += ["--particles", "8", "--turns", "32"]
+    line = ["--set", f"{q1}:MagneticMultipoleP.Kn1=0.31"]  # a line's setting: the run tracks it too
+    main([*command, *line, "--out", str(tmp_path / "command")])
+    said = capsys.readouterr().out
+    assert "injecting along the route fill (inj, ring, ext), on its pulses" in said
+    assert "delivered at inj (12 particles" in said
+    assert injected(tmp_path / "command") == ("ring", 1.7e-9)
+    assert 0.31 in BpmHistory.open(tmp_path / "command").info.values.values()
+    main([*command, "--no-pulses", "--out", str(tmp_path / "matched")])
+    assert injected(tmp_path / "matched") == (None, None)
+
+    machine = ev.machine(folder)
+    options = {"engine": "xsuite", "fidelity": ev.Fidelity.FAST, "beam": ev.Beam(particles=8), "turns": 32}
+    for pulsed, expected in ((True, ("ring", 1.7e-9)), (False, (None, None))):
+        ring = ev.start_ring(machine, "ring", tmp_path / f"notebook {pulsed}", pulses=pulsed, **options)
+        ring.wait(32)
+        ring.stop()
+        assert injected(tmp_path / f"notebook {pulsed}") == expected
+
+    va = VirtualAccelerator(load_source(folder), tmp_path / "state")
+    admin = User("root", Role.ADMIN)
+    made = va.create(admin, name="Acc", kind="ring", target="ring", engine="xsuite", fidelity="fast")
+    ring = va._run(va._instance(made["id"]).spec, {})
+    assert ring.pulses.name == "ring" and ring.delivered.charge == 1.7e-9
+    va.close()
+
+    # Pulses whose route is gone: told so, and what to do.
+    (folder / "routes.yaml").write_text("routes: {}\n")
+    with pytest.raises(SystemExit, match="need the route fill.*--no-pulses"):
+        main([*command, "--out", str(tmp_path / "none")])

@@ -132,8 +132,38 @@ test("the optics may have an operating mode's settings instead of the lattice's"
   await settings.selectOption("matched");
   await expect(page).toHaveURL(/mode=matched/);
   await expect(summary).toHaveText(/^Q 0\.4321,/);
-  await settings.selectOption("");
+  await settings.selectOption("design");
   await expect(summary).not.toHaveText(/^Q 0\.4321,/);
+  await expect(page).not.toHaveURL(/mode=/); // the ring's own: no route says another
+});
+
+test("a route run in an operating mode shows its optics in it, until another is chosen", async ({ page }) => {
+  // As above, a mode stood in; the server answers a route asked for without a mode in its own (its tests).
+  await page.route(
+    (url) => /\/api\/v1\/lattices\/[^/]+$/.test(url.pathname),
+    async (route) => {
+      const summary = await (await route.fetch()).json();
+      const routes = summary.routes.map((r: { name: string }) => (r.name === "transfer" ? { ...r, mode: "matched" } : r));
+      await route.fulfill({ json: { ...summary, modes: ["matched"], routes } });
+    },
+  );
+  const asked: (string | null)[] = [];
+  page.on("request", (request) => {
+    const url = new URL(request.url());
+    if (url.pathname.includes("transfer/optics")) asked.push(url.searchParams.get("mode"));
+  });
+  await open(page);
+  const settings = page.getByLabel("Optics settings");
+  await expect(settings).toHaveValue("design");
+  await page.getByRole("navigation", { name: "Routes" }).getByRole("button", { name: /transfer/ }).click();
+  await expect(settings).toHaveValue("matched");
+  await expect(settings).toHaveAttribute("title", /This one is run in mode matched/);
+  await expect(page).not.toHaveURL(/mode=/);
+  await settings.selectOption("design");
+  await expect(page).toHaveURL(/mode=design/);
+  await expect.poll(() => asked).toEqual([null, "design"]);
+  await settings.selectOption("matched"); // its own again
+  await expect(page).not.toHaveURL(/mode=/);
 });
 
 test("hovering the optics names the element and reads the optics there", async ({ page }) => {

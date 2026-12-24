@@ -1,6 +1,6 @@
 # ADR 0020: A machine's description lives in its folder; the package knows no machine
 
-Status: accepted (2026-11-11); amended 2026-12-18 (a new design version, `floor`), 2026-12-20 (one branch replaced in place) and 2026-12-21 (a match step's changes; the floor tied to a survey's frame): below. Scope:
+Status: accepted (2026-11-11); amended 2026-12-18 (a new design version, `floor`), 2026-12-20 (one branch replaced in place) 2026-12-21 (a match step's changes; the floor tied to a survey's frame) and 2026-12-22 (a renumbered line; given optics as a target; a beam carried to its branch's optics; magnets changed in place; the EIN's strengths and drifts the designers' again, and operating modes from design files) and 2026-12-23 (a second machine folder, for the 18 GeV RCS): below. Scope:
 - `import.yaml` in a machine folder (amends ADR 0005), `eicvibe.store.recipe`;
 - `eicvibe.importers.machine`, `.matching`, `.magnets` and `.preinjector` (the last was `eicvibe.machines.preinjector`, ADR 0012);
 - `eicvibe.virtual.bumps` and pulse programs' aims (amends ADR 0019);
@@ -35,15 +35,17 @@ So a re-import took these facts from the code, not from the folder, and `--pulse
      - `fork`: from a branch, at its end or after or before a place, into another, at its start or at a place's entrance or exit. A place is an occurrence's name, or `{marker_after: ELEMENT}`.
      - `septum` (decision 3).
    - `elements`: groups set on element definitions after joining, by name or pattern: corrections such as the BAR cavity's phase, and hardware such as bores and descriptions.
+   - `in_place` (2026-12-22): magnets the machine has in another length than its design files, about their middles, or not at all, with nothing else moved.
    - `beams`: a PARMELA distribution delivered at a branch's start. `ramps`: a ring's ramp from a parameter database's sheets.
    - `devices`: how the naming and device files start (area prefixes, series kinds, shared magnets, device abbreviations the repository lacks).
-   - `match`: the design matched (decision 4). `magnets`: the supplies' transfer functions and limits (decision 6).
+   - `modes` (2026-12-22): operating modes whose strengths come from other design files of the same line.
+   - `match`: the design matched (decision 4); a recipe without it takes the design's strengths as they are. `magnets`: the supplies' transfer functions and limits (decision 6).
 2. **`eicvibe import FOLDER` follows it** (`eicvibe.importers.machine`).
    - The first time, it writes the folder: the lattice files, the naming and device files from `devices`, the beams and the ramps.
    - Later it shows how the design files differ from the lattice files.
    - `--write` replaces the lattice files, keeping ids by name; `--devices` also updates the device files' references.
    - `--no-match` imports the design files' strengths as they are, and `--match` matches the folder's own lattice files in place. A match that does not reach its targets is shown but never written (2026-12-21).
-   - `--ramps` and `--magnets` write those alone, and `--convert-bmad` stages the Bmad designs first.
+   - `--ramps`, `--magnets` and `--modes` write those alone, and `--convert-bmad` stages the Bmad designs first.
    - `routes.yaml` is people's: the import reads it to match and never writes it.
 3. **A septum is a kind of connection**, one magnet a ring and its lines pass. Its fields are its traversals (`ring`, `injection`, `extraction`, as `branch/name`), `offset`, `driven` and `knife`.
    - Patches at the lines' side of the traversals carry the offset along each face's angle (ADR 0018).
@@ -167,6 +169,8 @@ With one branch changed, the machine was updated in place, with no new `_previou
 
 ## Amended 2026-12-21: a change of ours, matched after the design
 
+*The EIN no longer has this change: its drifts and strengths are the designers' again since 2026-12-22 (the last amendment). What the code can do stays.*
+
 Survey 2052M1006 (the design before) places the gun area where its infrastructure is. In the new design, rr18's last drift (`pre-dt7647`) is padded to 34.30 cm in s, but its survey's X and Z advance only 5 cm. With the RCS fixed, the cathode would be 28.66 cm short of where 2052M1006 has it: 29.30 cm of padding, less 0.51 cm (LTR_40_80 starts further back) and 0.13 cm (rr18's linac is longer on the floor than rr6's). The study `EIN/studies/ltr_drift_9d6d948` gives the details. The recipe now:
 - sets `pre-dt7647` to 5 cm (`elements`);
 - adds the 28.66 cm to the LTR's first drift, `dr001`, after the design is matched;
@@ -206,3 +210,97 @@ The optics at P1 fix only five of the six strengths. β, α and the dispersion f
 - **One body.** Relative to the RCS, no occurrence moved by more than 2.9e-13 m. The RCS's start is at X −433.0407, Z 943.5695, heading 0.93301 rad. The cathode is at X −554.9748, Z 879.2427, where the study's workbook puts it.
 - **The survey.** Our RTE is the survey's to 0.010 mm: 133 elements matched by name and occurrence, with Tao printing 5 decimals. Our RCS's septum is its MAR_SEP to 0.003 mm. Our RCS's arcs are not the 80-cell RCS's, because its extraction straight is 1.110 m longer.
 - **Tests.** A toy tie is checked: placement, one body, a line lengthened before it, and refusals. The EIN tests now hold the tie and the RTE's start on the survey's MAR_SEP. They check the LTR's start and heading relative to the RCS.
+
+## Amended 2026-12-22: the LTR from the designers' branch, a line renumbered
+
+*Later the same day the step `p1`, its strengths and the lengthened drift were taken out again (the last amendment). The LTR's version, its new names, the carried beam and the correctors stay.*
+
+On 2026-12-22 the user chose the LTR of einlattices' branch `LTR` (38435e1, 2026-12-17), which is not merged into main. Against LTR_40_80:
+- Every quadrupole and dipole is where it was. The correctors are 30.436 cm long (23 cm before) and come after their BPMs. Six screens and three beam current monitors are in.
+- There is one more corrector, beside ltr_bpm10. It is called ltr_cor09, and the old 09, 10, 11 and 12 are now 10, 11, 12 and 14.
+- The line starts from another beam: β 1.97 and 8.93 m, α 0.38 and −1.47 (9.07 and 20.39 m, −0.59 and −0.75 before).
+- The Penner bends are 0.02 % weaker, so that the line meets the RCS at 9° exactly.
+
+Its files are a checkout of that commit beside main's (`einlattices_ltr`, the LTR folder only). The recipe's `ltr` entry points there until the branch is merged.
+
+**Occurrences the design renamed are given: `eicvibe import --renamed BRANCH/OLD=NEW`.** The import keeps ids by name, and finds a rename by itself only where a magnet of the same length stays in its place. In a renumbered line the old names are other magnets', so by name each corrector would have taken its neighbour's id, supply and limits. With the renames given, ids and (with `--devices`) supplies follow the magnets, and the added one is new. The renames are the import's, not the recipe's: they hold for one change of design only.
+
+**A match target may be given optics: `target: {optics: {beta_x: ..., ...}}`.** P1 is an interface: the ITL and the ETL, and with them the LTR after P2, are matched to the beam there. The rule of 2026-12-21 holds for a new LTR too: a change before P1 is taken by the quadrupoles before P1 alone. So the recipe's one step is now `p1`:
+- Its `elements` lengthen the first drift and set the 21 strengths from P1 on to those the steps `p2`, `itl` and `rcs` had found with LTR_40_80. Those steps are in the recipe at commit 0ea6387 of the machine folder, to be taken back if the BAR, the RCS or these lines change.
+- It matches five quadrupoles to the optics at P1. ltr_qua04 keeps the design's strength, since only five of the six targets are independent.
+
+**The dispersion past the BAR is no longer closed.** No bend comes before P1, so the dispersion's invariant there is the start's: 0.000259 m with the new beam, 0.001351 m with the beam the lines were matched for. The step gives P1 the nearest dispersion this allows. The beam through the BAR lands on the RCS's optics (dispersion within 0.02 mm). The beam past it has the right β and α and lands 30 mm off in dispersion, H = 0.00042 m, about 2 % of emittance growth at rr6's energy spread. The designers' own file lands 35 mm off. Closing it needs the ETL and the merge matched again.
+
+**A delivered beam may be carried to its branch's optics: `beams: {ltr: {..., optics: branch}}`.** The only distribution there is at the LTR is rr6's, which the design no longer starts from. Its betatron motion is mapped linearly to the design's β and α, and its dispersion to the design's; its emittances, tails, energies and length stay. `optics: own`, the default, delivers it as PARMELA left it. `eicvibe import --beams` writes the beams again, alone.
+
+**Validation (2026-12-22).**
+- **The conversion.** Tao and the import agree on the branch's file: the places of 117 elements to 1e-13 m, the optics at P1, at P2 and at the end, and the injection angle to 1e-10.
+- **What changed.** Of the lattice files only `ltr.yaml` did. `devices/power.yaml` changed by the renames and the new corrector's supply, taken from a fresh import.
+- **Optics.** From P1 on, β is what it was to 1.4e-4 on both routes, in Xsuite and in TrackPad. The mismatch at the RCS is 2.5e-9. Before P1 the peak β is 54/67 m (54/78 m before) and the largest strength 3.45 m⁻² (4.05). Every polarity is as it was.
+- **Floor.** The cathode is 0.6 mm further back along the linac than on 2026-12-21, and P1, P2 and the BAR moved 1 mm.
+- **Tracking.** Of 1000 particles of the carried beam, all reach the BAR and 3 are lost in 4096 turns (999 and 2 before). Not carried, 25 are lost on the way.
+
+**Open, for the designers.**
+- **The starting beam.** No output of the preinjector in the repository has the new β and α: rr6 ends with 9.07 and 20.39 m, rr18 with about 7 and 63 m. The dispersion (16.5 mm, −11 mrad) is still rr6's.
+- **The correctors.** Whether the designers agree to the RCS's corrector (308 mm of steel, 370 mm over its coils) in place of their 30.436 cm (below), and whether the short one is 10 cm (the parameter database) or 11.
+
+**Magnets may differ from the design in place: `in_place`.** On 2026-12-22 the user asked for as few corrector types as possible (ADR 0014), and accepted the 30 mm of dispersion at the RCS, the ITL's and ETL's strengths and the new starting beam. The LTR's file has two correctors, 30.436 cm and 11 cm. `in_place` is a list of changes made in order after `elements`:
+- `{elements: PATTERN, length: L}` gives the elements the length L about their middles. The drifts beside each take half the difference.
+- `{elements: PATTERN, remove: true}` takes them out. The drift before each takes its length.
+
+A drift placed elsewhere too gets a definition of its own where it changes. A magnet with no drift beside it, or no room, is an error. For the EIN, 13 correctors are 0.308 m and the short ltr_cor13 stays 11 cm (the user, the same day; it had first been taken out, and the EIN no longer uses `remove`). The middles of all elements stay to 1.3e-13 m on the floor, and the optics of both routes to 1e-11 in Xsuite and in TrackPad.
+
+## Amended 2026-12-22: the designers' strengths, and two settings of the LTR
+
+The user's rule of that day: no strength, no large length and no total length differs from the designers' without their approval. An audit of the EIN against its design files found 27 quadrupole strengths and two drifts that did, all ours. The strengths came from matching the LTR, ITL and ETL so that one setting served both routes (ADR 0006), the drifts from putting the gun area where survey 2052M1006 has it. No designer had approved either.
+
+The designers run the LTR with two settings: `LTR_full_40` for the direct route and `LTR_P1` for the BAR. They differ in ltr_qua01 to 06, all before P1. The user chose to follow them:
+- **The recipe has no `match` and no longer changes `pre-dt7647` or the LTR's first drift.** The lattice files hold the designers' strengths and lengths. The earlier steps are in the recipe at commit 0ea6387 of the machine folder.
+- **`modes` in the recipe names a mode's design files.** The EIN's `bar` takes ltr_qua01 to 06 from `LTR_P1`. `eicvibe import --modes` writes them into `settings/bar.yaml`, with the file and its SHA-256 as their source. A plain import reports where the settings differ from the files. `--convert-bmad` stages these files too. A new folder gets its modes at once.
+- **`routes.yaml` gives the route `bar` the mode `bar`**, so whatever follows that route is set for it (ADR 0005).
+
+**What still differs from the design files**, each said in the recipe where it is:
+- 13 LTR correctors are 30.8 cm long in place of 30.436 cm, about their middles (the RCS's type, ADR 0014);
+- the RCS's cavities have 0.849 MV each in place of 1.12 MV, the ramp's value at injection;
+- the BAR's cavity has the phase π, for a stored beam above transition.
+
+**Validation (2026-12-22).** Xsuite and TrackPad give the same numbers.
+
+| Route, in its own setting | Bmag x | Bmag y | Dispersion off by | Largest β x, y |
+| --- | --- | --- | --- | --- |
+| direct, into the RCS | 1.0000 | 1.0000 | 35.1 mm | 69, 110 m |
+| through the BAR, into the BAR | 1.0001 | 1.0017 | 3.5 mm | |
+| through the BAR, into the RCS | 1.8058 | 1.2317 | 41.5 mm | 87, 70 m |
+
+- **The wrong setting is a large error**: either route in the other's setting is mismatched by 4.2 in x and about 1.2 in y.
+- **Lengths.** Every branch is as long as its design file says. A repeated import reports no difference in the lattice or in the settings.
+- **Floor.** The RCS, BAR, ITL, ETL and RTE did not move. The LTR starts 286.6 mm further forward, and the cathode moved 6.4 mm: the two drifts had nearly cancelled each other. The cathode is now about 7 mm further back along the linac than 2052M1006 has it.
+- **Supplies.** No magnet changes polarity between the two settings, and none of the mode's currents is beyond its supply.
+- **Tracking.** Of 200 particles of the delivered beam, all reach the BAR and 1 is lost in 2000 turns. A shortened `bar-fill` followed by `bar-to-rcs` runs through, each in the mode `bar`. With 800 turns between injections instead of 76 000 nothing damps, so the fill loses about half at each; the folder before this change loses as much. The full-length fill was not run again.
+
+**Open, for the designers.** The BAR's beam arrives at the RCS mismatched (1.81 and 1.23). The strengths after P2 in `LTR_P2_40` are the direct file's, so they were not matched for the beam the BAR gives. Whether a third set of strengths is meant there is theirs to say.
+
+## Amended 2026-12-23: a second machine folder, for the 18 GeV RCS
+
+The designers have the RCS in two versions: 40 cells to 9 GeV and 80 cells to 18 GeV, each with its LTR and RTE. The user asked for the 18 GeV one as a machine of its own. It is a folder beside the first, `EIN/machine_18GeV` (name `ein-18gev`), with its own recipe, and not a mode or a variant within one folder: the rings differ in their elements, so nearly every file differs.
+
+| | `EIN/machine` | `EIN/machine_18GeV` |
+| --- | --- | --- |
+| RCS | `RCS9GeV40CellV3`, 1509.153 m, 2 cavities | `RCSV6S1`, 1509.234 m, 8 cavities |
+| LTR, direct | `LTR_full_40` | `LTR_full_80` |
+| LTR, `bar` mode | `LTR_P1` | the same |
+| RTE | `rte40_261210` | `rte80_261210` |
+| Ramp sheets | `9GeV Lat`, `RF Ramp 9GeV Lat` | `18GeV`, `RF Ramp 18 GeV` (`rf_by: energy`, ADR 0013) |
+
+- **The injector is in both recipes.** The preinjector, ITL, BAR and ETL are identical in the two folders, and the LTR but for nine strengths and two bends' fields. A change to them has to be made in both; a test compares them.
+- **The RTE's start says where its beam is** (`elements: rte.lat_start: {ParticleP: ...}`, ADR 0018): the septa of this version steer the beam onto the axis.
+- **Copied from the first folder, by hand:** `routes.yaml`, `pulses/`, `sources.yaml`, the BPM types and three tasks. `tasks/rcs-ramp.yaml` is new.
+
+**Validation (2026-12-23).**
+- The RCS's tunes, β and dispersion are those of `RCSV6S1.twiss` (Q 43.1297, 47.2100), and its survey is the designers' to 0.5 µm. The LTR and RTE are where Tao puts them.
+- The direct beam lands in the RCS with Bmag 1.000 in both planes and 61 mm of dispersion error (35 mm at 9 GeV). Through the BAR the figures are those of 9 GeV: 1.000 and 1.002 into the BAR, 1.81 and 1.23 into the RCS.
+- `eicvibe check` finds one thing, `pre-q1166`'s supply, as at 9 GeV.
+- **Ramp.** `rcs-ramp` on Xsuite, with radiation: all 20 particles go from 0.75 to 18 GeV and are extracted after the flattop (turn 24 288 of the ramp, 122 ms), with ε_x 28.5 nm, σ_δ 1.41e-3 and σ_z 5.6 mm. Twenty particles say the ramp works, not how much it loses.
+- **Direct shots.** 20 on TrackPad, no particle lost. The BAR tasks were not run in this folder: the BAR and its lines are the other folder's.
+
+**Open, for the designers.** The larger dispersion error; an RF sheet for this ring; the 13 correctors of the RCS's type (as at 9 GeV).

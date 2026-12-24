@@ -2,9 +2,10 @@
 
     eicvibe-va users STATE
     eicvibe-va add-user STATE NAME --role physicist      prints the new password
-    eicvibe-va password STATE NAME                       prints a new password
+    eicvibe-va password STATE NAME                       prints a new password; revokes their tokens
     eicvibe-va role STATE NAME operator
     eicvibe-va token STATE NAME --label "orbit notebook" prints a token for the notebook client
+    eicvibe-va tokens STATE NAME                         lists them; eicvibe-va revoke STATE NAME ID
     eicvibe-va log STATE [--machine M] [--user U] [--limit 50]
     eicvibe-va actions STATE [--machine M] [--limit 50]
 
@@ -51,6 +52,13 @@ def main(argv: list[str] | None = None) -> None:
     c.add_argument("state")
     c.add_argument("name")
     c.add_argument("--label", default="notebook")
+    c = commands.add_parser("tokens", help="a user's API and agent tokens, with their ids")
+    c.add_argument("state")
+    c.add_argument("name")
+    c = commands.add_parser("revoke", help="revoke one of a user's tokens, by its id")
+    c.add_argument("state")
+    c.add_argument("name")
+    c.add_argument("id")
     for name in ("log", "actions"):
         c = commands.add_parser(name, help=f"the {'write' if name == 'log' else 'action'} log, newest first")
         c.add_argument("state")
@@ -80,6 +88,13 @@ def main(argv: list[str] | None = None) -> None:
                 raise SystemExit(f"no user {args.name}")
             print(store.issue_token(args.name, "api", args.label))
             store.act(CONSOLE, "issue token", name=args.name, label=args.label)
+        elif args.command == "tokens":
+            for t in store.tokens(args.name):
+                print(f"{t['id']}  {t['kind']:<6} {t['created'][:19]}  {t['label']}")
+        elif args.command == "revoke":
+            label = store.revoke(args.name, args.id)
+            store.act(CONSOLE, "revoke token", name=args.name, label=label)
+            print(f"revoked {label}")
         elif args.command == "log":
             for w in reversed(store.writes(machine=args.machine, user=args.user, limit=args.limit)):
                 outcome = "" if w["applied"] else f"  REFUSED: {w['refusal']}"

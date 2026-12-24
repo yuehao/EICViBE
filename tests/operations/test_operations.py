@@ -10,6 +10,9 @@ pytest.importorskip("xtrack")
 
 from eicvibe.api.demo import demo_lattice  # noqa: E402
 from eicvibe.domain.machine import generate_registry  # noqa: E402
+from eicvibe.engines import engine as find_engine  # noqa: E402
+from eicvibe.engines.contracts import Effect, Options  # noqa: E402
+from eicvibe.engines.worker import EngineWorker  # noqa: E402
 from eicvibe.operations.bump import local_bump  # noqa: E402
 from eicvibe.operations.model import MachineModel  # noqa: E402
 from eicvibe.operations.orbit import correct_orbit  # noqa: E402
@@ -48,6 +51,29 @@ def test_the_model_knows_the_rings_bpms_correctors_and_quadrupoles(ring):
     assert len(ring.quadrupoles) == 22
     orbit = ring.orbit()
     assert np.max(np.abs(orbit["x"])) < 1e-8  # the design ring's closed orbit is on axis (to its tolerance)
+
+
+def test_trackpads_model_moves_the_orbit_and_tunes_as_xsuites_does(settings):
+    """A machine's proposals are computed with its own engine. TrackPad's optics are 4D and its orbits 6D:
+    the model asks each for what it has, in a process of the engine's own (a server's threads cannot run
+    Julia)."""
+    if not find_engine("trackpad").available():
+        pytest.skip("TrackPad is not installed")
+    options = Options(effects={Effect.LONGITUDINAL, Effect.RADIATION_DAMPING})
+    found = {}
+    for name in ("xsuite", "trackpad"):
+        worker = EngineWorker(name)
+        try:
+            with MachineModel(settings, "ring", engine=name, options=options, worker=worker) as model:
+                corrector, quadrupole = model.correctors["x"][3], model.quadrupoles[0]
+                moved = model.orbit({corrector.channel: 1.0})["x"] - model.orbit()["x"]
+                stronger = model.optics({quadrupole.channel: 1.01 * model.value(quadrupole.channel)})
+                found[name] = moved, stronger.tune_x - model.optics().tune_x
+        finally:
+            worker.close()
+    (x_orbit, x_tune), (t_orbit, t_tune) = found["xsuite"], found["trackpad"]
+    assert np.abs(x_orbit).max() > 1e-5 and t_orbit == pytest.approx(x_orbit, rel=0.02, abs=1e-6)
+    assert abs(x_tune) > 1e-4 and t_tune == pytest.approx(x_tune, rel=0.02)
 
 
 def test_svd_correction_takes_out_an_orbit_error_and_checks_itself_in_the_model(settings, ring):

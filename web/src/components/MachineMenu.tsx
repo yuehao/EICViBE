@@ -3,7 +3,8 @@
 // sandbox of their own from it, to try changes without disturbing anyone, and
 // start, stop or remove their sandboxes, or give them other errors (ADR 0011);
 // doing so asks them to log in. A ring with a ramp profile shows where it is in
-// its ramp, and an operator ramps it from here (ADR 0013).
+// its ramp, and an operator ramps it from here (ADR 0013); one with pulsed
+// kickers is filled and emptied from here (ADR 0019).
 
 import { useState } from "react";
 
@@ -50,6 +51,11 @@ export function MachineMenu({ machines, chosen, auth, onChoose, onChanged, onNot
     chosen &&
     auth.withLogin(`To ramp ${chosen.name}, log in.`, () => va.ramp(chosen.id, "ramp from the viewer")).then(onChanged, fail);
 
+  const operates = mine || !me?.logged_in || atLeast(me.role, "operator");
+  const pulsed = (chosen?.state === "running" && chosen.pulses) || [];
+  const fire = (what: string, action: (id: string, reason: string) => Promise<void>) =>
+    chosen && auth.withLogin(`To ${what} ${chosen.name}'s beam, log in.`, () => action(chosen.id, `${what} from the viewer`)).then(onChanged, fail);
+
   return (
     <span className="machine-menu">
       {chosen ? <i className={`state-dot ${chosen.state}`} title={`${chosen.name} is ${chosen.state}`} /> : null}
@@ -78,6 +84,16 @@ export function MachineMenu({ machines, chosen, auth, onChoose, onChanged, onNot
       {chosen?.ramp && chosen.cycle?.state === "injection" && (!me?.logged_in || atLeast(me.role, "operator")) ? (
         <button type="button" onClick={ramp} title={`Ramp ${chosen.target} as its ramp ${chosen.ramp} says: to extraction, then a fresh bunch at injection`}>
           Ramp
+        </button>
+      ) : null}
+      {chosen && operates && pulsed.includes("injection") ? (
+        <button type="button" onClick={() => fire("inject", va.inject)} title={`Inject a bunch into ${chosen.target} on its pulses: it adds to the stored one`}>
+          Inject
+        </button>
+      ) : null}
+      {chosen && operates && pulsed.includes("extraction") ? (
+        <button type="button" onClick={() => fire("extract", va.extract)} title={`Send ${chosen.target}'s stored bunch out on its extraction pulses`}>
+          Extract
         </button>
       ) : null}
       {chosen && (!me?.logged_in || atLeast(me.role, "physicist")) ? (

@@ -51,11 +51,16 @@ requires = ["uv_build>=0.12.10,<0.13.0"]
 build-backend = "uv_build"
 
 [dependency-groups]
-dev = [
+# What the tests need without TrackPad: continuous integration has no Julia (.github/workflows/ci.yml).
+test = [
     "cpymad>=1.19",
-    "eicvibe[web,xsuite,trackpad,notebook]",
+    "eicvibe[web,xsuite,notebook]",
     "httpx2>=2.13.1",
     "pytest>=9.1.1",
+]
+dev = [
+    { include-group = "test" },
+    "eicvibe[trackpad]",
 ]
 
 [tool.uv]

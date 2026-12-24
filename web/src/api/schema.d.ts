@@ -13,7 +13,8 @@ export interface paths {
         };
         /**
          * Ai Status
-         * @description The AI features (ADR 0009): whether they are on, which model answers, and whether it does.
+         * @description The AI features (ADR 0009): whether they are on, which model answers, whether it does, and
+         *     whether the caller may ask it.
          */
         get: operations["ai_status_api_v1_ai_get"];
         put?: never;
@@ -55,7 +56,7 @@ export interface paths {
         put?: never;
         /**
          * Explain Check
-         * @description A few sentences on a run's check, from its numbers, written by the local model as it goes.
+         * @description A few sentences on a run's check, from its numbers, written by the model as it goes.
          */
         post: operations["explain_check_api_v1_ai_explain_check_post"];
         delete?: never;
@@ -805,6 +806,26 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/va/me/tokens/{ident}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        /**
+         * Revoke Token
+         * @description Revoke one of the caller's API or agent tokens: whatever uses it is refused from now on.
+         */
+        delete: operations["revoke_token_api_v1_va_me_tokens__ident__delete"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/va/operations": {
         parameters: {
             query?: never;
@@ -1188,6 +1209,11 @@ export interface components {
             /** Reason */
             reason: string;
             /**
+             * Refusal
+             * @description Why this caller may not ask (a cloud model's owner pays for each question)
+             */
+            refusal?: string | null;
+            /**
              * Where
              * @description Where the questions go: 'on this server', 'by OpenAI', ...
              */
@@ -1245,6 +1271,11 @@ export interface components {
              * @description The virtual accelerator's machine chosen
              */
             machine?: string | null;
+            /**
+             * Mode
+             * @description Its operating mode, as the optics are asked for
+             */
+            mode?: string | null;
             /**
              * Occurrence
              * @description The selected occurrence's id
@@ -1465,6 +1496,11 @@ export interface components {
             kind: string;
             /** Length */
             length: number;
+            /**
+             * Mode
+             * @description The operating mode its optics are in unless another is asked for: the one of every route through it, where they have the same; none: the lattice's own settings
+             */
+            mode?: string | null;
             /** Name */
             name: string;
             /** Occurrences */
@@ -2116,7 +2152,10 @@ export interface components {
              * @description ring or route
              */
             kind: string;
-            /** Mode */
+            /**
+             * Mode
+             * @description The operating mode it runs in; none: the lattice's own settings
+             */
             mode: string | null;
             /** Name */
             name: string;
@@ -2261,7 +2300,10 @@ export interface components {
              * @enum {string}
              */
             kind: "ring" | "route";
-            /** Mode */
+            /**
+             * Mode
+             * @description An operating mode, or design (the lattice's own settings); by default the one its route is run with (own_modes)
+             */
             mode?: string | null;
             /** Name */
             name: string;
@@ -2332,6 +2374,12 @@ export interface components {
              * @description Lattice (design) name
              */
             name: string;
+            /**
+             * Records
+             * @description Its engineering records, kept elsewhere (ADR 0024)
+             * @default []
+             */
+            records: components["schemas"]["Record"][];
             /** S Enter */
             s_enter: number;
             /** S Exit */
@@ -2682,6 +2730,8 @@ export interface components {
              * @description The supply's limits, in its engineering unit
              */
             limits?: number[] | null;
+            /** @description Where the limits are recorded; null where they are assumed */
+            limits_recorded?: components["schemas"]["Record"] | null;
             /** Magnets */
             magnets: number;
             /**
@@ -3007,6 +3057,43 @@ export interface components {
              */
             reason: string;
         };
+        /**
+         * Record
+         * @description Where a number or a component's data are recorded, outside the machine folder (ADR 0024).
+         */
+        Record: {
+            /**
+             * Document
+             * @description Its number in a document system
+             */
+            document?: string | null;
+            /** Owner */
+            owner?: string | null;
+            /**
+             * Read
+             * @description The day the folder's numbers were last taken from it
+             */
+            read?: string | null;
+            /**
+             * Record
+             * @description Where in it: a sheet and row, a page, a part number
+             */
+            record: string | null;
+            /** Revision */
+            revision?: string | null;
+            /**
+             * Source
+             * @description The machine folder's name for the source
+             */
+            source: string;
+            /** Title */
+            title: string;
+            /**
+             * Url
+             * @description The record's web address, or the source's
+             */
+            url: string | null;
+        };
         /** Reference */
         Reference: {
             /**
@@ -3093,6 +3180,11 @@ export interface components {
             id: string;
             /** Length */
             length: number;
+            /**
+             * Mode
+             * @description The operating mode it is run with, so its optics are in it unless another is asked for; none: the lattice's own settings
+             */
+            mode?: string | null;
             /** Name */
             name: string;
             /**
@@ -3445,6 +3537,11 @@ export interface components {
             /** Created */
             created: string;
             /**
+             * Id
+             * @description Names it to revoke it; not the token
+             */
+            id: string;
+            /**
              * Kind
              * @default api
              */
@@ -3493,6 +3590,8 @@ export interface components {
              * @description polynomial, table or service
              */
             kind: string;
+            /** @description Where it is recorded; null where the folder does not say */
+            recorded?: components["schemas"]["Record"] | null;
             /**
              * Source
              * @description placeholder, design (the magnet's coil and aperture, ADR 0014) or measured
@@ -3610,6 +3709,13 @@ export interface components {
             fidelities: string[];
             /** Modes */
             modes: string[];
+            /**
+             * Own Modes
+             * @description The mode a ring (ring:<name>) or a route (route:<name>) is run with unless another is chosen; one that is not here has the lattice's own settings
+             */
+            own_modes: {
+                [key: string]: string;
+            };
             /** Rings */
             rings: string[];
             /** Routes */
@@ -3907,7 +4013,7 @@ export interface operations {
                 /** @description Engine name; see /engines */
                 engine?: string;
                 fidelity?: components["schemas"]["Fidelity"];
-                /** @description An operating mode of the machine (see the summary's modes); none: the lattice's */
+                /** @description An operating mode of the machine (see the summary's modes), or design: the lattice's own settings. By default the branch's or route's own mode (see the summary) */
                 mode?: string | null;
             };
             header?: never;
@@ -5177,6 +5283,35 @@ export interface operations {
                 content: {
                     "application/json": components["schemas"]["TokenIssued"];
                 };
+            };
+            /** @description Validation Error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["HTTPValidationError"];
+                };
+            };
+        };
+    };
+    revoke_token_api_v1_va_me_tokens__ident__delete: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                ident: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Successful Response */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
             };
             /** @description Validation Error */
             422: {

@@ -2,7 +2,10 @@
 // a placeholder marked as one, since its current is not the real magnet's; and red where the design
 // asks more current than the supply's limits give, a design the supply cannot run.
 
+import type { components } from "../api/schema";
 import { formatNumber } from "../model/format";
+
+type RecordedAt = components["schemas"]["Record"];
 
 const SOURCE_TITLES: Record<string, string> = {
   placeholder: "A placeholder transfer function, not this magnet's: the current shown is not the real one",
@@ -16,6 +19,27 @@ export function SourceBadge({ source }: { source: string | null | undefined }) {
   return (
     <span className={`badge ${source}`} data-testid="source-badge" title={SOURCE_TITLES[source] ?? "Where the transfer function comes from"}>
       {source}
+    </span>
+  );
+}
+
+/** Where a number or a component is recorded, outside the machine folder (ADR 0024): a link where it has an address. */
+export function RecordLink({ record }: { record: RecordedAt }) {
+  const where = record.record ? `${record.title}: ${record.record}` : record.title;
+  const about = [
+    record.document ? `document ${record.document}` : null,
+    record.revision ? `revision ${record.revision}` : null,
+    record.owner ? `owner ${record.owner}` : "owner not given",
+    record.read ? `our numbers taken ${record.read}` : null,
+  ].filter(Boolean);
+  const title = about.join(" · ");
+  return record.url ? (
+    <a className="record" data-testid="record" href={record.url} target="_blank" rel="noopener noreferrer" title={title}>
+      {where} ↗
+    </a>
+  ) : (
+    <span className="record" data-testid="record" title={title}>
+      {where}
     </span>
   );
 }

@@ -11,6 +11,7 @@ the parameters against the sheet's table.
 
 import math
 from pathlib import Path
+from typing import Literal
 
 import numpy as np
 
@@ -25,11 +26,19 @@ MS = 1e-3
 
 
 def read_rcs_ramp(
-    path: str | Path, *, energy_sheet: str, rf_sheet: str, branch: str, name: str
+    path: str | Path,
+    *,
+    energy_sheet: str,
+    rf_sheet: str,
+    rf_by: Literal["time", "energy"] = "time",
+    branch: str,
+    name: str,
+    folder: str | Path | None = None,
 ) -> RampProfile:
     """A ring's ramp from the RCS parameter database: the waveform of ``energy_sheet``, the RF program
-    of ``rf_sheet``. Raises ValueError where the sheets are not as expected, or the waveform rebuilt
-    from the sheet's parameters is not the sheet's own table."""
+    of ``rf_sheet``, read by its times or (``rf_by``) its energies. Raises ValueError where the sheets are
+    not as expected, or the waveform rebuilt from the sheet's parameters is not the sheet's own table. The
+    ramp's record of its source names the workbook relative to ``folder``, the machine's."""
     path = Path(path)
     sheets = {title.strip(): rows for title, rows in read_xlsx(path).items()}
     for sheet in (energy_sheet, rf_sheet):
@@ -46,7 +55,7 @@ def read_rcs_ramp(
     )
     period = _labelled(rows, "Circ", energy_sheet) / C_LIGHT  # the sheet's turn
     _check_waveform(energy, period, rows, times, energy_sheet)
-    rf = _rf_program(sheets[rf_sheet], rf_sheet)
+    rf = _rf_program(sheets[rf_sheet], rf_sheet, rf_by)
     return RampProfile(
         name=name,
         branch=branch,
@@ -57,6 +66,7 @@ def read_rcs_ramp(
         cycle=round(sum(times.values()), 9),
         source=file_source(
             path,
+            folder,
             sheets=[energy_sheet, rf_sheet],
             note="the energy program as its parameters; the RF program as its table",
         ),
@@ -128,11 +138,12 @@ def _check_waveform(
         )
 
 
-def _rf_program(rows: list[list[str]], sheet: str) -> RfProgram:
+def _rf_program(rows: list[list[str]], sheet: str, by: Literal["time", "energy"]) -> RfProgram:
     header, table = _table(rows, "time", sheet)
     time = _column(header, table, "time (sec)")
     phase = np.radians(_column(header, table, "phase degrees", "phase (deg)"))
     return RfProgram(
+        by=by,
         time=tuple(time),
         voltage=tuple(_column(header, table, "voltage")),
         phase=tuple(phase),

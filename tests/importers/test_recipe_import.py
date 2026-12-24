@@ -18,7 +18,7 @@ from eicvibe.importers.machine import (  # noqa: E402
 )
 from eicvibe.store import FileError, check_machine, load_machine, name_ids  # noqa: E402
 from eicvibe.store.recipe import read_recipe  # noqa: E402
-from tests.importers.toy_machine import RECIPE, toy  # noqa: E402
+from tests.importers.toy_machine import INJ, RECIPE, toy  # noqa: E402
 
 
 @pytest.fixture
@@ -105,6 +105,75 @@ def test_corrections_and_additions_go_onto_the_definitions(machine):
     assert {p.element.BoreP.radius for p in quads if p.name != "qinj"} == {0.03}
 
 
+def in_place(folder, *changes):
+    """The toy imported with ``in_place`` changes."""
+    lines = "".join(f"  - {c}\n" for c in changes).replace("{", "{{").replace("}", "}}")
+    return assemble(toy(folder, RECIPE.replace("devices:\n", f"in_place:\n{lines}devices:\n"))).lattice
+
+
+def test_magnets_take_another_length_or_go_with_nothing_else_moved(tmp_path, machine):
+    def middles(lattice, branch):
+        return {
+            p.name: (p.s_enter + p.s_exit) / 2
+            for p in lattice.layout(branch).placements
+            if p.kind.value != "Drift"
+        }
+
+    design = assemble(machine).lattice
+    ours = in_place(tmp_path / "a", "{elements: inj.q1, remove: true}", '{elements: "*.q?", length: 0.4}')
+    # In order: q1 is gone when the pattern is looked at; every other quadrupole of one letter and a
+    # digit or a letter has the new length, wherever it is placed.
+    assert "inj.q1" not in {e.name for e in ours.elements}
+    lengths = {p.name: p.length for b in ("inj", "ring", "ext") for p in ours.layout(b).placements}
+    assert (lengths["q2"], lengths["q3"], lengths["qf_1"], lengths["qd_4"]) == (0.4, 0.4, 0.4, 0.4)
+    assert lengths["qinj"] == 0.5
+    for branch in ("inj", "ring", "ext"):
+        before, after = middles(design, branch), middles(ours, branch)
+        assert set(before) - set(after) == ({"q1"} if branch == "inj" else set())
+        assert after == pytest.approx({name: before[name] for name in after}, abs=1e-12)
+        assert ours.layout(branch).length == pytest.approx(design.layout(branch).length, abs=1e-12)
+
+
+def test_a_drift_placed_twice_changes_only_beside_the_magnet():
+    from eicvibe.domain.lattice import BranchKind, LatticeBuilder
+    from eicvibe.importers.machine import fit_in_place
+    from eicvibe.store.recipe import InPlace
+
+    builder = LatticeBuilder("line")
+    builder.define("a.gap", "Drift", length=0.2, tags=("PIPE",), ApertureP={"x_max": 0.02})
+    builder.define("a.k1", "Kicker", length=0.3)
+    builder.define("a.k2", "Kicker", length=0.3)
+    builder.define("a.q", "Quadrupole", length=0.3)
+    builder.add_branch("a", BranchKind.LINAC)
+    for element, name in (
+        ("a.gap", "gap_1"), ("a.k1", "k1"), ("a.gap", "gap_2"), ("a.k2", "k2"), ("a.gap", "gap_3"),
+        ("a.q", "q"), ("a.gap", "gap_4"),
+    ):  # fmt: skip
+        builder.append("a", element, name=name)
+    fit_in_place(builder, InPlace(elements="a.k?", length=0.36))
+    lattice = builder.build()
+    line = {p.name: p for p in lattice.layout("a").placements}
+    # Between the two magnets the drift gives twice; the one beside neither keeps the shared definition.
+    assert [round(line[f"gap_{k}"].length, 12) for k in (1, 2, 3, 4)] == [0.17, 0.14, 0.17, 0.2]
+    assert [line[f"gap_{k}"].definition.name for k in (1, 2, 3, 4)] == [
+        "a.gap_1", "a.gap_2", "a.gap_3", "a.gap",
+    ]  # fmt: skip
+    assert line["gap_2"].element.ApertureP.x_max == 0.02 and line["gap_2"].tags == {"PIPE"}
+    assert line["q"].s_enter == pytest.approx(1.2) and lattice.layout("a").length == pytest.approx(1.7)
+    with pytest.raises(ValueError, match=r"a\.q: no room: a/gap_3 is 180 mm short"):
+        fit_in_place(builder, InPlace(elements="a.q", length=1.0))
+
+
+def test_a_change_in_place_that_cannot_be_made_says_why(tmp_path):
+    with pytest.raises(ValueError, match="in_place: inj.nothing matches no element"):
+        in_place(tmp_path / "a", "{elements: inj.nothing, remove: true}")
+    with pytest.raises(ValueError, match="ring/mk has no drift beside it"):  # right after QINJ
+        in_place(tmp_path / "b", "{elements: ring.mk, length: 0.1}")
+    for k, wrong in enumerate(("{elements: inj.q1}", "{elements: inj.q1, length: 0.2, remove: true}")):
+        with pytest.raises(FileError, match="in_place gives a length, or remove: true"):
+            in_place(tmp_path / f"c{k}", wrong)
+
+
 def test_the_floor_can_stay_with_a_ring_and_place_the_first_branch_back_from_it(tmp_path):
     from eicvibe.geometry.floor import floor_geometry
 
@@ -185,6 +254,9 @@ def test_a_new_folder_then_an_import_again_shows_what_changed(machine):
     assert loaded.lattice == name_ids(assembled.lattice)
     assert loaded.source["importer"] == "eicvibe.importers.machine" and len(loaded.source["files"]) == 4
     assert check_machine(machine) == []
+    # The files' paths are the folder's own, as the two may be cloned or copied elsewhere together.
+    for entry in loaded.source["files"].values():
+        assert entry["path"].startswith("../designs/") and (machine / entry["path"]).is_file()
     assert update_machine(machine, assembled) == ()  # the design files have not changed
     ring = machine / "lattice" / "ring.yaml"
     text = ring.read_text()
@@ -247,6 +319,74 @@ def test_an_import_that_would_leave_a_supply_without_its_magnet_is_refused(machi
     assert not any(p.name == "q2" for p in load_machine(machine).lattice.layout("inj").placements)
 
 
+def test_a_renumbered_line_is_imported_by_the_renames_given(machine, capsys):
+    """The design adds a quadrupole between two and calls it q2, the old q2 q3: told so, the import keeps
+    the old one's id, its supply and what people set there; by name, they would go to the new one."""
+    from eicvibe.store.cli import main
+
+    write_new_machine(machine, assemble(machine))
+    before = {p.name: p.id for p in load_machine(machine).lattice.layout("inj").placements}
+    power = machine / "devices" / "power.yaml"
+    [line] = [text for text in power.read_text().splitlines() if text.strip().startswith("inj/q2:")]
+    limits = line[line.index("limits:") : line.index("]") + 1]
+    power.write_text(power.read_text().replace(line, line.replace(limits, "limits: [-7.0, 7.0]")))
+    design = machine.parent / "designs" / "madx" / "inj.madx"
+    text = design.read_text().replace("ISEPTUM:", "Q3: QUADRUPOLE, L=0.3, K1=-0.3;\nISEPTUM:", 1)
+    text = text.replace("Q2: QUADRUPOLE, L=0.3, K1=-0.3;", "Q2: QUADRUPOLE, L=0.2, K1=0.1;")
+    design.write_text(text.replace("Q2, AT=2.15;", "Q2, AT=1.65; Q3, AT=2.2;"))  # moved 5 cm, too
+
+    whole = contents(machine)
+    for wrong, said in (
+        ("inj/q2", "takes branch/old=new"),
+        ("inj/q9=q3", "the folder has no inj/q9"),
+        ("inj/q2=q9", "the import has no inj/q9"),
+        ("inj/q2=iseptum", "inj/q2 is a Quadrupole, inj/iseptum a Bend"),
+    ):
+        assert main(["import", str(machine), "--write", "--devices", "--renamed", wrong]) == 1
+        assert said in capsys.readouterr().err and contents(machine) == whole
+
+    main(["import", str(machine), "--write", "--devices", "--renamed", "inj/q2=q3"])
+    after = {p.name: p.id for p in load_machine(machine).lattice.layout("inj").placements}
+    assert after["q3"] == before["q2"] and after["q1"] == before["q1"]
+    assert after["q2"] not in before.values()
+    [now] = [text for text in power.read_text().splitlines() if text.strip().startswith("inj/q3:")]
+    assert "limits: [-7.0, 7.0]" in now and "inj/q3" in now and "inj/q2" not in power.read_text()
+
+
+def test_a_delivered_beam_may_be_carried_to_the_branchs_optics(machine, capsys):
+    """The design starts the line with another beam than the one there is: the particles are carried to
+    it (``optics: branch``), and ``--beams`` writes them again after a change."""
+    import numpy as np
+
+    from eicvibe.store.cli import main
+
+    designs = machine.parent / "designs"
+    rng = np.random.default_rng(1)
+    columns = rng.standard_normal((500, 6)) * [1e-3, 0.2, 5e-4, 0.1, 1e-3, 2.0] + [0, 0, 0, 0, 0, 1000.0]
+    np.savetxt(designs / "beam.dat", columns)
+    (designs / "start.bmad").write_text("BEGINNING[BETA_A] = 2.0\nBEGINNING[BETA_B] = 9.0\n")
+    recipe = (machine / "import.yaml").read_text()
+    recipe = recipe.replace("end_at: mark.end}", "end_at: mark.end, initial: start.bmad}")
+    beams = "beams:\n  inj: {parmela: beam.dat, charge: 1.0e-9}\n"
+    (machine / "import.yaml").write_text(recipe + beams)
+    write_new_machine(machine, assemble(machine))
+
+    def beta():
+        p = load_machine(machine).beams["inj"].particles
+        x, px = (p[:, i] - p[:, i].mean() for i in (0, 1))
+        return np.mean(x * x) / np.sqrt(np.mean(x * x) * np.mean(px * px) - np.mean(x * px) ** 2)
+
+    assert beta() != pytest.approx(2.0, rel=0.1)
+    assert "optics" not in load_machine(machine).beams["inj"].source
+    kept = {k: v for k, v in contents(machine).items() if not k.startswith(("beams/", "import"))}
+    (machine / "import.yaml").write_text(recipe + beams.replace("1.0e-9", "1.0e-9, optics: branch"))
+    assert main(["import", str(machine), "--beams"]) == 0
+    assert "wrote" in capsys.readouterr().out
+    assert beta() == pytest.approx(2.0, rel=0.02)  # with the part that goes with delta
+    assert "carried" in load_machine(machine).beams["inj"].source["optics"]
+    assert {k: v for k, v in contents(machine).items() if not k.startswith(("beams/", "import"))} == kept
+
+
 def test_new_monitors_become_bpms_unless_the_recipe_tags_them_as_other_instruments(machine):
     write_new_machine(machine, assemble(machine), recipe_of(machine))
     designs = machine.parent / "designs" / "madx"
@@ -301,3 +441,60 @@ def test_the_folder_check_reads_the_recipe(machine):
     recipe.write_text(text.replace("format: eicvibe-import 1", "format: eicvibe-import 9"))
     [problem] = check_machine(machine)
     assert problem.startswith("import: ") and "not an import recipe: format" in problem
+
+
+def with_mode(folder, line, names="q*"):
+    """The toy imported with a mode ``hot`` from another file of its injection line."""
+    recipe = RECIPE + (
+        "modes:\n  hot:\n    description: The line at other strengths.\n    strengths:\n"
+        f'      - {{{{branch: inj, names: "{names}", file: madx/hot.madx}}}}\n'
+    )
+    machine = toy(folder, recipe)
+    (folder / "designs" / "madx" / "hot.madx").write_text(line)
+    return machine
+
+
+def test_an_operating_mode_comes_from_another_design_file_of_its_line(tmp_path, capsys):
+    from eicvibe.importers.machine import mode_changes
+    from eicvibe.store import mode_values
+    from eicvibe.store.cli import main
+
+    hot = INJ.replace("K1=0.3;", "K1=0.35;").replace("K1=-0.3;", "K1=-0.31;")
+    machine = with_mode(tmp_path, hot)
+    write_new_machine(machine, assemble(machine))
+    lattice, k1 = load_machine(machine).lattice, "MagneticMultipoleP.Kn1"
+    q1, q2 = (lattice.placement(n, branch="inj") for n in ("q1", "q2"))
+    assert (q1.element.MagneticMultipoleP.Kn1, q2.element.MagneticMultipoleP.Kn1) == (0.3, -0.3)  # the design
+    assert mode_values(machine, "hot", lattice) == {(q1.id, k1): 0.35, (q2.id, k1): -0.31}
+    text = (machine / "settings" / "hot.yaml").read_text()
+    assert text.startswith("# The line at other strengths.") and "../designs/madx/hot.madx" in text
+
+    # The designers change it: an import says so, and writes it only when asked to.
+    (tmp_path / "designs" / "madx" / "hot.madx").write_text(hot.replace("0.35", "0.36"))
+    capsys.readouterr()
+    assert main(["import", str(machine)]) == 0
+    assert "mode hot: inj/q1 MagneticMultipoleP.Kn1: 0.35 -> 0.36" in capsys.readouterr().out
+    assert mode_values(machine, "hot", lattice)[q1.id, k1] == 0.35
+    assert main(["import", str(machine), "--modes"]) == 0
+    assert mode_values(machine, "hot", lattice)[q1.id, k1] == 0.36
+    assert mode_changes(machine, lattice, recipe_of(machine)) == []
+
+
+@pytest.mark.parametrize(
+    ("line", "names", "says"),
+    [
+        (INJ.replace("Q2", "Q9"), "q*", "inj has no q9"),
+        (
+            INJ.replace("Q1: QUADRUPOLE, L=0.3", "Q1: QUADRUPOLE, L=0.4"),
+            "q*",
+            "its q1 is a Quadrupole of 0.4 m",
+        ),
+        (INJ, "x*", "'x.' matches no magnet of it"),
+    ],
+)
+def test_a_mode_from_another_lines_file_is_refused(tmp_path, line, names, says):
+    from eicvibe.importers.machine import mode_settings
+
+    machine = with_mode(tmp_path, line, names)
+    with pytest.raises(ValueError, match=says):
+        mode_settings(machine, assemble(machine).lattice)

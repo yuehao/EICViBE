@@ -28,9 +28,10 @@ import numpy as np
 from pydantic import BaseModel, Field
 
 from eicvibe.ai import AiConfig, load_config, save_config
-from eicvibe.domain.lattice import Lattice, Route
+from eicvibe.domain.lattice import Lattice, Route, mode_of, own_mode
 from eicvibe.domain.machine import MachineRegistry
 from eicvibe.engines.contracts import Effect, Fidelity, Options
+from eicvibe.engines.worker import EngineWorker
 from eicvibe.virtual.errors import ErrorSpec
 
 from .settings import MachineSettings, Values
@@ -58,7 +59,11 @@ class MachineSpec(BaseModel):
         None, description="xsuite or trackpad; None: TrackPad when installed, Xsuite for a ring with a ramp"
     )
     fidelity: str = "standard"
-    mode: str | None = Field(None, description="An operating mode of the machine files: settings/<mode>.yaml")
+    mode: str | None = Field(
+        None,
+        description="An operating mode of the machine files: settings/<mode>.yaml, or design (the lattice's "
+        "own settings); none: the one its route is run with (routes.yaml), else the lattice's",
+    )
     shared: bool = True
     owner: str
     parent: str | None = Field(None, description="The machine a sandbox was copied from")
@@ -95,18 +100,28 @@ class Source:
     """Rings' pulsed kickers (a machine folder's pulses/), by the ring's branch name (ADR 0019)."""
 
     def modes(self) -> list[str]:
-        if self.folder is None:
-            return []
-        return sorted(p.stem for p in (self.folder / "settings").glob("*.yaml"))
+        from eicvibe.store import mode_names
+
+        return [] if self.folder is None else mode_names(self.folder)
 
     def mode_values(self, mode: str | None) -> Values:
-        if not mode:
+        """An operating mode's settings; none for None, the lattice's own."""
+        if mode is None:
             return {}
-        if mode not in self.modes():
-            raise ValueError(f"no mode {mode}; modes: {', '.join(self.modes()) or 'none'}")
-        from eicvibe.store import read_settings
+        if self.folder is None:
+            raise ValueError(f"no operating mode {mode}: {self.name} is a lattice file, which has none")
+        from eicvibe.store import mode_values
 
-        return {(s.occurrence, s.parameter): s.value for s in read_settings(self.folder, mode, self.lattice)}
+        return mode_values(self.folder, mode, self.lattice)
+
+    def own_mode(self, kind: str, target: str) -> str | None:
+        """The operating mode a ring or a route is run with, unless another is chosen: its route's (for a
+        ring with pulsed kickers, the route its beam comes and goes by)."""
+        if kind == "route":
+            return self.routes[target].mode if target in self.routes else None
+        pulses = self.pulses.get(target)
+        route = self.routes.get(pulses.route) if pulses is not None else None
+        return route.mode if route is not None else own_mode(self.lattice, self.routes.values(), [target])
 
 
 def load_source(path: str | Path) -> Source:
@@ -148,6 +163,9 @@ class Instance:
     run: Any = None
     started: str | None = None
     lock: threading.Lock = field(default_factory=threading.Lock)
+    """Its state changes under it. Taken before the service's own lock, where both are."""
+    launching: threading.Thread | None = None
+    """What started it last: opens the run, then watches it to its end."""
 
     @property
     def run_id(self) -> str | None:
@@ -191,6 +209,8 @@ class VirtualAccelerator:
         self.retention_bytes = retention_bytes
         self._lock = threading.RLock()
         self._settings: dict[str | None, MachineSettings] = {}
+        self._model_workers: dict[str, EngineWorker] = {}
+        """The engines proposals are computed with, by name (:meth:`_model_worker`)."""
         self._instances = {m["id"]: Instance(MachineSpec(**_spec_fields(m))) for m in self.store.machines()}
 
     # -- the AI features (ADR 0009) -----------------------------------------------------------
@@ -266,10 +286,17 @@ class VirtualAccelerator:
     def close(self) -> None:
         """Stop every machine (the live settings stay; a shared machine with autostart comes back)."""
         for instance in list(self._instances.values()):
-            run = instance.run
+            with instance.lock:
+                run, starting = instance.run, instance.state == "starting"
+                instance.run, instance.state = None, "stopped"
+            if starting:
+                instance.launching.join(timeout=30)  # it sees the machine is not starting any more
             if run is not None:
                 run.stop(timeout=30)
-                instance.run, instance.state = None, "stopped"
+        with self._lock:
+            workers, self._model_workers = list(self._model_workers.values()), {}
+        for worker in workers:
+            worker.close()
         self.store.close()
 
     # -- reading ------------------------------------------------------------------------------
@@ -290,6 +317,12 @@ class VirtualAccelerator:
             "rings": rings,
             "routes": sorted(self.source.routes),
             "modes": self.source.modes(),
+            "own_modes": {
+                f"{kind}:{name}": mode
+                for kind, names in (("ring", rings), ("route", self.source.routes))
+                for name in names
+                if (mode := self.source.own_mode(kind, name)) is not None
+            },
             "engines": engines,
             "fidelities": [f.value for f in Fidelity],
             "sandbox_quota": self.sandbox_quota,
@@ -304,6 +337,7 @@ class VirtualAccelerator:
     def _entry(self, instance: Instance) -> dict[str, Any]:
         live = self.store.live(instance.spec.id)
         return instance.spec.model_dump() | {
+            "mode": self._mode(instance.spec),
             "state": instance.state,
             "error": instance.error,
             "run": instance.run_id,
@@ -316,6 +350,10 @@ class VirtualAccelerator:
             "pulses": self._pulses(instance.spec),
             "firing": getattr(instance.run, "firing", None) if instance.state == "running" else None,
         }
+
+    def _mode(self, spec: MachineSpec) -> str | None:
+        """The operating mode a machine runs in; None: the lattice's own settings."""
+        return mode_of(spec.mode, self.source.own_mode(spec.kind, spec.target))
 
     def _ramp(self, spec: MachineSpec) -> str | None:
         """The ramp profile a ring machine runs on command (ADR 0013); None for a route or a ring without."""
@@ -333,7 +371,7 @@ class VirtualAccelerator:
     def settings(self, machine_id: str, changed: bool = False) -> list[dict[str, Any]]:
         """Every setting channel: original (design and mode), live, the value now, who changed it."""
         instance = self._instance(machine_id)
-        settings = self._machine_settings(instance.spec.mode)
+        settings = self._machine_settings(self._mode(instance.spec))
         live = self.store.live(machine_id)
         rows = []
         for name, s in settings.settings.items():
@@ -401,7 +439,7 @@ class VirtualAccelerator:
         else:
             raise ValueError("a machine is a ring or a route")
         Fidelity(fidelity)
-        self.source.mode_values(mode)  # the mode exists
+        self.source.mode_values(mode_of(mode, None))  # the mode exists
         with self._lock:
             used = self.store.machine_ids()
             base = _slug(name)
@@ -553,6 +591,8 @@ class VirtualAccelerator:
         def stop() -> None:
             if run is not None:
                 run.stop(timeout=60)
+            else:  # it was starting: its launch sees the machine is stopping, and ends the run it opened
+                instance.launching.join()
             with instance.lock:
                 instance.run, instance.state = None, "stopped"
 
@@ -567,30 +607,82 @@ class VirtualAccelerator:
             if instance.state in ("starting", "running", "stopping"):
                 raise Conflict(f"{instance.spec.id} is {instance.state}")
             instance.state, instance.error = "starting", None
-        self.store.act(user, "start", instance.spec.id, reason)
+            instance.launching = threading.Thread(
+                target=self._life, args=(instance,), name=f"run {instance.spec.id}", daemon=True
+            )
+            self.store.act(user, "start", instance.spec.id, reason)
+            instance.launching.start()
 
-        def launch() -> None:
-            try:
-                run = self._run(instance.spec)
-                run.start()
-                with instance.lock:
-                    instance.run, instance.state = run, "running"
-                    instance.started = datetime.now(UTC).isoformat(timespec="seconds")
-                self.store.act("service", "running", instance.spec.id, run=run.run_id, engine=run.engine)
-            except Exception as error:  # noqa: BLE001 - reported on the machine and in the log
-                with instance.lock:
-                    instance.state, instance.error = "failed", f"{type(error).__name__}: {error}"
-                self.store.act("service", "failed", instance.spec.id, error=instance.error)
+    def _life(self, instance: Instance) -> None:
+        """A machine's run from its start to its end. Settings written while it was starting reach it as
+        it begins to run; one stopped meanwhile does not run; and a run that ends by itself (its engine
+        failed, its disk is full) leaves the machine failed, not running."""
+        ident, run = instance.spec.id, None
+        try:
+            live = self.live(ident)
+            run = self._run(instance.spec, live)
+            run.start()
+        except Exception as error:  # noqa: BLE001 - reported on the machine and in the log
+            if run is not None:
+                run.stop(timeout=60)  # closes what it had opened
+            self._failed(instance, "starting", error)
+            return
+        with instance.lock, self._lock:
+            runs = instance.state == "starting"
+            if runs:
+                instance.run, instance.state = run, "running"
+                instance.started = datetime.now(UTC).isoformat(timespec="seconds")
+                self._catch_up(instance, live)
+        if not runs:  # stopped while it was starting
+            run.stop(timeout=60)
+            return
+        self.store.act("service", "running", ident, run=run.run_id, engine=run.engine)
+        run.join()
+        with instance.lock:
+            if instance.run is not run or instance.state != "running":
+                return  # someone stopped it
+            instance.state = "stopping"
+        run.stop(timeout=60)  # closes its engine
+        self._failed(instance, "stopping", run.error or RuntimeError("the run ended by itself"), run.run_id)
 
-        threading.Thread(target=launch, name=f"start {instance.spec.id}", daemon=True).start()
+    def _failed(
+        self, instance: Instance, during: str, error: BaseException, run_id: str | None = None
+    ) -> None:
+        """A machine failed in the state ``during``; one that has left that state is what it is."""
+        message = f"{type(error).__name__}: {error}"
+        with instance.lock:
+            if instance.state != during:
+                return
+            instance.run, instance.state, instance.error = None, "failed", message
+        _log.error("%s failed: %s", instance.spec.id, message)
+        self.store.act(
+            "service", "failed", instance.spec.id, error=message, **({"run": run_id} if run_id else {})
+        )
 
-    def _run(self, spec: MachineSpec):
-        """A ring or route run of the machine as it is now: its mode's settings and its live ones."""
-        from eicvibe.virtual import Beam, MachineErrors, RingRun, RouteRun
+    def _catch_up(self, instance: Instance, started: Mapping[str, float]) -> None:
+        """Give a run that has just started what was written since its settings were read (``started``, by
+        channel)."""
+        spec = instance.spec
+        settings, now = self._machine_settings(self._mode(spec)), self.live(spec.id)
+        written = {
+            c: settings.value(c, now)
+            for c in started.keys() | now.keys()
+            if c in settings.settings and settings.value(c, now) != settings.value(c, started)
+        }
+        if values := self._for(spec, settings.lattice_values(now, written)) if written else {}:
+            instance.run.update(values, by="service", reason="written while it was starting")
 
-        settings = self._machine_settings(spec.mode)
-        values = self._for(spec, settings.start_values(self.live(spec.id)))
-        run_id = f"{spec.id}-{datetime.now(UTC):%Y%m%dT%H%M%S}"
+    def _run(self, spec: MachineSpec, live: Mapping[str, float]):
+        """A ring or route run of the machine: its mode's settings and its ``live`` ones."""
+        from eicvibe.virtual import Beam, MachineErrors, RingRun, RouteRun, delivered_at, ring_transfer
+
+        settings = self._machine_settings(self._mode(spec))
+        values = self._for(spec, settings.start_values(live))
+        base = run_id = f"{spec.id}-{datetime.now(UTC):%Y%m%dT%H%M%S}"
+        again = 1
+        while (self.runs / run_id).exists():  # started twice within a second
+            again += 1
+            run_id = f"{base}-{again}"
         common = {
             "engine": spec.engine,
             "fidelity": Fidelity(spec.fidelity),
@@ -607,7 +699,6 @@ class VirtualAccelerator:
         if spec.kind == "ring":
             branch = lattice.layout(spec.target).id
             pulses = self.source.pulses.get(spec.target)
-            route = self.source.routes.get(pulses.route) if pulses is not None else None
             return RingRun(
                 lattice,
                 branch,
@@ -615,9 +706,7 @@ class VirtualAccelerator:
                 max_rate=spec.rate or self.ring_rate,
                 ramp_turns=spec.ramp_turns,
                 ramp=self.source.ramps.get(spec.target),
-                pulses=pulses,
-                route=route,
-                delivered=self._delivered(route) if route is not None else None,
+                **ring_transfer(lattice, branch, pulses, self.source.routes, self.source.beams),
                 **common,
             )
         route = self.source.routes[spec.target]
@@ -626,30 +715,19 @@ class VirtualAccelerator:
             route,
             self.runs / run_id,
             rate=spec.rate or self.route_rate,
-            delivered=self._delivered(route),
+            delivered=delivered_at(lattice, route, self.source.beams),
             **common,
         )
-
-    def _delivered(self, route: Route):
-        """The beam delivered where a route starts (ADR 0012): at its first branch's start, or none."""
-        lattice, first = self.source.lattice, route.segments[0]
-        delivered = self.source.beams.get(lattice.branch(first.branch).name)
-        if delivered is not None and lattice.layout(first.branch).placements[0].id != first.start:
-            return None  # delivered at the branch's start; this route starts further on
-        return delivered
 
     def _branches(self, spec: MachineSpec) -> list[str]:
         """The branches a machine tracks, by id: its ring (and with pulsed kickers the lines its beam
         comes down and goes on in, ADR 0019), or its route's, in order."""
         if spec.kind == "ring":
-            ring = self.source.lattice.layout(spec.target).id
-            pulses = self.source.pulses.get(spec.target)
-            if pulses is None or pulses.route not in self.source.routes:
-                return [ring]
-            from eicvibe.virtual import RingTransfer
+            from eicvibe.virtual import tracked_branches
 
-            transfer = RingTransfer.of(self.source.lattice, self.source.routes[pulses.route], ring)
-            return [ring, *transfer.lines]
+            pulses = self.source.pulses.get(spec.target)
+            route = self.source.routes.get(pulses.route) if pulses is not None else None
+            return tracked_branches(self.source.lattice, spec.target, route)
         return list(dict.fromkeys(s.branch for s in self.source.routes[spec.target].segments))
 
     def _for(self, spec: MachineSpec, values: Values) -> Values:
@@ -678,7 +756,7 @@ class VirtualAccelerator:
         self._may(user, instance, Role.PHYSICIST)
         if not changes:
             raise ValueError("no changes")
-        settings = self._machine_settings(instance.spec.mode)
+        settings = self._machine_settings(self._mode(instance.spec))
         correlation = correlation or uuid.uuid4().hex[:12]
         with self._lock:
             live = self.live(machine_id)
@@ -710,10 +788,11 @@ class VirtualAccelerator:
                 machine_id, user.name, entries, correlation, reason, instance.run_id, instance.position
             )
             after = self.live(machine_id)
-        if applied and instance.run is not None and instance.state == "running":
-            values = self._for(instance.spec, settings.lattice_values(after, applied))
-            if values:
-                instance.run.update(values, by=user.name, correlation=correlation, reason=reason)
+            # Under the lock, so a machine that starts to run meanwhile takes each write once and in order.
+            if applied and instance.run is not None and instance.state == "running":
+                values = self._for(instance.spec, settings.lattice_values(after, applied))
+                if values:
+                    instance.run.update(values, by=user.name, correlation=correlation, reason=reason)
         return {
             "correlation": correlation,
             "applied": bool(applied),
@@ -728,7 +807,7 @@ class VirtualAccelerator:
         """Put channels (all changed ones by default) back to their original values, logged as writes."""
         instance = self._instance(machine_id)
         self._may(user, instance, Role.OPERATOR if channels is None else Role.PHYSICIST)
-        settings = self._machine_settings(instance.spec.mode)
+        settings = self._machine_settings(self._mode(instance.spec))
         live = self.live(machine_id)
         names = [c for c in (channels if channels is not None else live) if c in live]
         if not names:
@@ -750,7 +829,7 @@ class VirtualAccelerator:
         instance = self._instance(machine_id)
         self._may(user, instance, Role.OPERATOR)
         snapshot = self.store.snapshot(snapshot_id)
-        settings = self._machine_settings(instance.spec.mode)
+        settings = self._machine_settings(self._mode(instance.spec))
         live = self.live(machine_id)
         wanted = {c: v for c, v in snapshot["live"].items() if c in settings.settings}
         changes = {c: v for c, v in wanted.items() if live.get(c) != v}
@@ -807,6 +886,7 @@ class VirtualAccelerator:
         catalog's (ADR 0017): its parameters are validated, and what verifies it is measured beforehand."""
         from eicvibe.operations.catalog import operation
         from eicvibe.operations.model import MachineModel
+        from eicvibe.virtual import default_engine
 
         instance = self._instance(machine_id)
         self._may(user, instance, Role.PHYSICIST, agent=True)
@@ -817,7 +897,7 @@ class VirtualAccelerator:
             raise ValueError(f"{declared.label} is for {kinds} so far, not a {spec.kind}")
         parameters = declared.parameters.model_validate(request)
         request = {"operation": declared.name, **parameters.model_dump(), "reason": request.get("reason", "")}
-        settings = self._machine_settings(spec.mode)
+        settings = self._machine_settings(self._mode(spec))
         context: dict[str, Any] = {"turn": instance.position}
         if declared.verified_by == "orbit" and instance.state == "running":
             try:
@@ -831,18 +911,22 @@ class VirtualAccelerator:
             effects = frozenset() if instance.run.warnings else instance.run.options.effects
         options = Options(fidelity=Fidelity(spec.fidelity), effects=effects)
         measured = _Measured(lambda: context.get("orbit_before") or self._measured_orbit(instance))
-        with MachineModel(settings, spec.target, self.live(machine_id), options=options) as model:
-            try:
+        name = instance.run.engine if instance.run is not None else spec.engine or default_engine()
+        live = self.live(machine_id)
+        try:
+            with MachineModel(
+                settings, spec.target, live, engine=name, options=options, worker=self._model_worker(name)
+            ) as model:
                 proposal = declared.propose(model, parameters, measured)
-            except ValueError, KeyError, Conflict, Forbidden:
-                raise
-            except Exception as error:  # noqa: BLE001 - the engines' own errors, whichever engine
-                _log.exception("%s on %s failed in the model", declared.name, machine_id)
-                raise ValueError(
-                    f"{declared.label} could not be computed in the model: {type(error).__name__}: {error}"
-                ) from error
-            if declared.verified_by == "tunes":
-                context["tunes_before"] = self.tunes(machine_id)
+        except ValueError, KeyError, Conflict, Forbidden:
+            raise
+        except Exception as error:  # noqa: BLE001 - the engines' own errors, whichever engine
+            _log.exception("%s on %s failed in the model", declared.name, machine_id)
+            raise ValueError(
+                f"{declared.label} could not be computed in the model: {type(error).__name__}: {error}"
+            ) from error
+        if declared.verified_by == "tunes":
+            context["tunes_before"] = self.tunes(machine_id)
         ident = uuid.uuid4().hex[:10]
         stored = proposal.model_dump(mode="json") | {"context": context}
         self.store.add_proposal(ident, machine_id, user, declared.name, request, stored, instance.position)
@@ -851,6 +935,14 @@ class VirtualAccelerator:
             agent=user.agent, summary=proposal.summary,
         )  # fmt: skip
         return self.store.proposal(ident)
+
+    def _model_worker(self, name: str) -> EngineWorker:
+        """The process an engine computes proposals in: apart from the machines' own, which go on
+        tracking meanwhile, and started on first use."""
+        with self._lock:
+            if name not in self._model_workers:
+                self._model_workers[name] = EngineWorker(name)
+            return self._model_workers[name]
 
     def proposals(self, machine_id: str, waiting: bool = False) -> list[dict[str, Any]]:
         self._instance(machine_id)
@@ -936,7 +1028,7 @@ class VirtualAccelerator:
         if row["state"] != "proposed":
             raise Conflict(f"proposal {ident} is {row['state']}")
         proposal = Proposal.model_validate(row["proposal"])
-        settings = self._machine_settings(instance.spec.mode)
+        settings = self._machine_settings(self._mode(instance.spec))
         live = self.live(row["machine"])
         moved = [
             c.channel

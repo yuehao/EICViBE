@@ -62,7 +62,7 @@ def test_on_by_default_with_the_local_model_and_only_administrators_see_its_sett
 
 
 def test_an_administrator_tries_then_chooses_claude_and_the_key_is_kept_unseen(setup):
-    http, admin, _, va, fake = setup
+    http, admin, ann, va, fake = setup
     choice = {
         "enabled": True,
         "provider": "anthropic",
@@ -84,12 +84,19 @@ def test_an_administrator_tries_then_chooses_claude_and_the_key_is_kept_unseen(s
     )
     status = http.get("/api/v1/ai").json()
     assert (status["provider"], status["model"], status["available"]) == ("anthropic", "claude-test", True)
-    # The viewer's question now goes to the provider, with the key.
+    # The viewer's question now goes to the provider, with the key: a logged-in user's, as the key's owner
+    # pays for it.
     digest = http.get("/api/v1/lattices").json()[0]["digest"]
-    assert (
-        http.post("/api/v1/ai/ask", json={"question": "?", "digest": digest, "branch": "ring"}).text
-        == "Ready."
-    )
+    question = {"question": "?", "digest": digest, "branch": "ring"}
+    sent = len(fake.headers)
+    refused = http.post("/api/v1/ai/ask", json=question)
+    assert refused.status_code == 401 and "log in" in refused.json()["detail"]
+    check = {"run": "none", "source": "kick", "first": 0, "turns": 512, "engine": "xsuite"}
+    assert http.post("/api/v1/ai/explain-check", json=check).status_code == 401
+    assert len(fake.headers) == sent  # nothing went out
+    assert "log in" in http.get("/api/v1/ai").json()["refusal"]
+    assert ann.get("/api/v1/ai").json()["refusal"] is None
+    assert ann.post("/api/v1/ai/ask", json=question).text == "Ready."
     assert fake.headers[-1]["X-Api-Key"] == KEY
     # The key is kept for its owner only, logged as changed, and sent back nowhere.
     path = va.state / "ai.json"

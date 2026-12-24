@@ -771,6 +771,15 @@ table.poses td {
   border-left: 2px solid var(--border);
 }
 
+.records {
+  margin: 0;
+  padding-left: 16px;
+}
+
+.record {
+  overflow-wrap: anywhere;
+}
+
 .badge.placeholder {
   background: #f59f00;
   color: #1d2330;
@@ -1589,6 +1598,10 @@ table.errors-table td {
 
 input.error-number {
   width: 6em;
+}
+
+input.error-branches {
+  width: 7em;
 }
 
 .errors-bpms label {

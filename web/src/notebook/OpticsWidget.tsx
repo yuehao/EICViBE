@@ -7,6 +7,7 @@ import { useCallback, useMemo, useRef } from "react";
 import type { ViewerData } from "../api/data";
 import { LinearView, type LinearViewHandle } from "../components/LinearView";
 import { OpticsView } from "../components/OpticsView";
+import { ownMode } from "../model/route";
 import { createStore, sameTarget, type Target } from "../model/store";
 import type { WidgetModel } from "./kernel";
 import { useLattice } from "./lattice";
@@ -50,6 +51,7 @@ export function OpticsWidget({ model, data }: { model: WidgetModel; data: Viewer
           initialEngine={(model.get("engine") as string) || undefined}
           initialFidelity={(model.get("fidelity") as string) || undefined}
           modes={lattice.summary.modes ?? []}
+          ownMode={ownMode(lattice.summary, lattice.current)}
           initialMode={(model.get("mode") as string) || undefined}
           onSelect={select}
           onChoice={onChoice}

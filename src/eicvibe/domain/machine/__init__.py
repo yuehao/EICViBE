@@ -38,7 +38,17 @@ from .power import (
     TransferService,
 )
 from .pulses import Kick, PulseAim, PulseProgram, PulseShape, RingPulses, pulse_problems, waveform
-from .ramps import EnergyRamp, RampProfile, RampTiming, RfProgram, ramp_cavities, ramp_problems, ramp_timing
+from .ramps import (
+    EnergyRamp,
+    RampProfile,
+    RampTiming,
+    RfProgram,
+    ramp_cavities,
+    ramp_problems,
+    ramp_rf_problems,
+    ramp_timing,
+    ramp_voltage,
+)
 from .registry import (
     Calibration,
     CalibrationSource,
@@ -54,6 +64,7 @@ from .registry import (
     Slot,
     ValueType,
 )
+from .sources import ExternalSource, SourceRef, split_ref
 
 __all__ = [
     "Acquisition",
@@ -68,6 +79,7 @@ __all__ = [
     "DeviceType",
     "EicName",
     "EnergyRamp",
+    "ExternalSource",
     "Kick",
     "MachineDescription",
     "MachineRegistry",
@@ -93,6 +105,7 @@ __all__ = [
     "SharedMagnet",
     "SharedName",
     "Slot",
+    "SourceRef",
     "Supply",
     "SupplyCircuit",
     "TableTransfer",
@@ -113,8 +126,11 @@ __all__ = [
     "pulse_problems",
     "ramp_cavities",
     "ramp_timing",
+    "ramp_voltage",
     "ramp_problems",
+    "ramp_rf_problems",
     "ring_sectors",
     "slot_names",
+    "split_ref",
     "waveform",
 ]

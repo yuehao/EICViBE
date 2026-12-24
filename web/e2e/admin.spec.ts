@@ -148,6 +148,8 @@ test("an administrator chooses a machine's errors, which it draws when it starts
   await expect(page.getByTestId("errors-note")).toContainText("no Bend or Quadrupole or Sextupole named any here");
   await editor.getByLabel("Names, row 1").fill("");
   await expect(editor.getByTestId("chooses-magnet-1")).toHaveText("67 magnets");
+  await editor.getByLabel("Branches, row 1").fill("ring"); // kept as typed: a save once widened it to every branch
+  await expect(editor.getByTestId("chooses-magnet-1")).toHaveText("67 magnets");
   await editor.getByLabel("pitch mrad, row 1").fill("0.1");
   await editor.getByRole("button", { name: "+ Fluctuating supply" }).click();
   await editor.getByLabel("Supply names, row 1").fill("b_*");
@@ -159,7 +161,7 @@ test("an administrator chooses a machine's errors, which it draws when it starts
 
   const entry = (await (await request.get(`/api/v1/va/machines/${machine.id}/errors`)).json()) as {
     errors: {
-      magnets: { x_offset: number; roll: number; pitch: number; select: { kinds: string[] } }[];
+      magnets: { x_offset: number; roll: number; pitch: number; select: { kinds: string[]; branches: string[] } }[];
       supplies: { rms: number; ripple: { frequency: number; amplitude: number }[]; select: { names: string[] } }[];
       bpms: { roll_rms: number };
     };
@@ -168,6 +170,7 @@ test("an administrator chooses a machine's errors, which it draws when it starts
   const stored = entry.errors;
   expect(entry.chosen).toEqual({ magnets: [67], supplies: [1] }); // the string of b_* bends is one supply
   expect(stored.magnets[0]!.select.kinds).toEqual(["Bend", "Quadrupole", "Sextupole"]);
+  expect(stored.magnets[0]!.select.branches).toEqual(["ring"]);
   expect([stored.magnets[0]!.x_offset, stored.magnets[0]!.roll, stored.magnets[0]!.pitch]).toEqual([2e-4, 5e-4, 1e-4]);
   expect(stored.supplies[0]!.select.names).toEqual(["b_*"]);
   expect(stored.supplies[0]!.rms).toBeCloseTo(1e-5, 12);
@@ -317,6 +320,26 @@ test("a magnet on a string shows its supply's setting, which only the supply's o
   await page.getByRole("option", { name: /\bQF_2\b/ }).first().click();
   await expect(setpoints).toContainText("27 A");
   await expect(setpoints).toContainText("set by e2e-string-physicist");
+});
+
+test("a user revokes a notebook's token, which then no longer writes", async ({ page, request }) => {
+  await asAdmin(request);
+  const password = await addUser(request, "token-operator", "operator");
+  await adminLogin(page, "token-operator", password);
+  await page.getByRole("button", { name: "Account" }).click();
+  await page.getByLabel("Token label").fill("lost laptop");
+  await page.getByRole("button", { name: "New token" }).click();
+  const shown = await page.locator(".admin-outcome pre").innerText();
+  const token = /token="([^"]+)"/.exec(shown)![1]!;
+  const who = async () => {
+    const me = await (await fetch(new URL("/api/v1/va/me", page.url()), { headers: { Authorization: `Bearer ${token}` } })).json();
+    return (me as { name: string }).name;
+  };
+  expect(await who()).toBe("token-operator");
+  page.once("dialog", (dialog) => void dialog.accept());
+  await page.getByRole("button", { name: "Revoke lost laptop" }).click();
+  await expect(page.getByRole("button", { name: "Revoke lost laptop" })).toHaveCount(0);
+  expect(await who()).toBe("anonymous");
 });
 
 test("an administrator deletes a past run's BPM history from the History tab, and the log keeps it", async ({ page, request }) => {

@@ -118,7 +118,9 @@ Severity:
 
 ## Bugs found on the way (not about generality)
 
-- **The web errors editor drops each row's branch choice when it saves**, widening the errors to every branch. [ErrorsEditor.tsx:105](../web/src/components/ErrorsEditor.tsx#L105), [:125](../web/src/components/ErrorsEditor.tsx#L125)
-- **A machine's proposals are always computed with Xsuite**, whatever engine the machine runs. [va/service.py:834](../src/eicvibe/va/service.py#L834), [operations/model.py:70](../src/eicvibe/operations/model.py#L70)
-- **The web client has no Extract action**, so an accumulator's extraction can be fired only through the API. [web/src/api/va.ts:93](../web/src/api/va.ts#L93)
-- **`eicvibe-virtual ring` and `start_ring` pass no pulses, route or delivered beam**, so from there the BAR runs as a plain ring that replaces its bunch on every injection. [virtual/\_\_main\_\_.py:159](../src/eicvibe/virtual/__main__.py#L159), [notebook/\_\_init\_\_.py:191](../src/eicvibe/notebook/__init__.py#L191)
+All four fixed on 2026-12-22:
+
+- The web errors editor dropped each row's branch choice when it saved, widening the errors to every branch: it now has a Branches field and keeps it.
+- A machine's proposals were always computed with Xsuite: they are computed with the machine's engine (ADR 0010).
+- The web client had no Extract action (nor Inject): the machine menu and the administration page have both, for a running ring with those pulse programs.
+- `eicvibe-virtual ring` and `start_ring` passed no pulses, route or delivered beam, so from there the BAR ran as a plain ring: they take the folder's (ADR 0019), unless told not to.

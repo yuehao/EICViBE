@@ -5,9 +5,13 @@ eicvibe build FOLDER      check, then write build/
 eicvibe import FOLDER     import the design files by the folder's import.yaml (ADR 0020): the first
                           time, write the folder; then show how they differ from the lattice files,
                           and with --write replace those. --match matches the lattice files in place,
-                          --ramps writes the rings' ramps, --magnets the supplies' transfer functions.
+                          --ramps writes the rings' ramps, --modes the operating modes the design files
+                          give, --magnets the supplies' transfer functions.
                           Each writes all of its files or, where it fails, none
 eicvibe pulses FOLDER     list the rings' pulse programs; --solve finds their kicks to their aims
+eicvibe sources FOLDER    where the engineering data are recorded (ADR 0024): what rests on each source, and
+                          what has none; --ask asks a source's engineering tool and shows how its numbers
+                          differ from the folder's, which stay as they are
 """
 
 import argparse
@@ -45,12 +49,31 @@ def main(argv: list[str] | None = None) -> int:
         help="with --write: device references follow renamed magnets, and new instruments become BPMs",
     )
     imports.add_argument(
+        "--renamed",
+        action="append",
+        default=[],
+        metavar="BRANCH/OLD=NEW",
+        help="an occurrence the design renamed, when its old name is now another's (a line renumbered); "
+        "may be repeated. Its id, and with --devices its supply, follow it",
+    )
+    imports.add_argument(
         "--no-match", action="store_true", help="import the design files' strengths as they are"
     )
     imports.add_argument(
         "--match", action="store_true", help="match the folder's own lattice files in place, by the recipe"
     )
     imports.add_argument("--ramps", action="store_true", help="add or replace the rings' ramps (ramps/) only")
+    imports.add_argument(
+        "--beams",
+        action="store_true",
+        help="add or replace the beams delivered at branches' starts (beams/) only",
+    )
+    imports.add_argument(
+        "--modes",
+        action="store_true",
+        help="put the operating modes the design files give into settings/ only; what people set there "
+        "beside them is kept",
+    )
     imports.add_argument(
         "--magnets",
         action="store_true",
@@ -74,12 +97,26 @@ def main(argv: list[str] | None = None) -> int:
     pulses.add_argument("names", nargs="*", help="the pulse files (pulses/<name>.yaml); all by default")
     pulses.add_argument("--solve", action="store_true", help="find the kicks' peaks to their programs' aims")
     pulses.add_argument("--engine", default="xsuite")
+    sources = commands.add_parser(
+        "sources", help="where the engineering data are recorded, and what has no source (ADR 0024)"
+    )
+    sources.add_argument("folder", type=Path)
+    sources.add_argument(
+        "--ask",
+        metavar="SOURCE",
+        action="append",
+        default=[],
+        help="run this source's engineering tool, as this computer's tools file has it, and compare its "
+        "numbers with the folder's; writes nothing",
+    )
     args = parser.parse_args(argv)
     try:
         if args.command == "import":
             return _import(args)
         if args.command == "pulses":
             return _pulses(args)
+        if args.command == "sources":
+            return _sources(args)
         problems = check_machine(args.folder)
         machine = load_machine(args.folder)
     except FileError as error:
@@ -115,6 +152,7 @@ def _import(args) -> int:
     from eicvibe.importers import machine as importing
     from eicvibe.importers.matching import match_design, match_report
 
+    from .beams import write_beam
     from .machine import (
         ROUTES_FILE,
         is_machine,
@@ -141,13 +179,34 @@ def _import(args) -> int:
             print(f"{source} -> {conversion.madx}")
             for note in conversion.notes:
                 print(f"  {note}")
-    if (args.match or args.ramps or args.magnets) and not is_machine(folder):
+    try:
+        renamed = _renames(args.renamed)
+    except ValueError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    if (args.match or args.ramps or args.beams or args.modes or args.magnets or renamed) and not is_machine(
+        folder
+    ):
         print(f"error: {folder} is not a machine folder yet: import its design files first", file=sys.stderr)
         return 1
     if args.ramps:
         found_ramps = importing.ramps(folder, recipe)
         with edited(folder) as draft:
             written = [path.relative_to(draft) for ramp in found_ramps for path in write_ramp(draft, ramp)]
+        for path in written:
+            print(f"wrote {folder / path}")
+        return _report(folder)
+    if args.beams:
+        found_beams = importing.delivered_beams(folder, load_lattice(folder), recipe)
+        with edited(folder) as draft:
+            written = [path.relative_to(draft) for beam in found_beams for path in write_beam(draft, beam)]
+        for path in written:
+            print(f"wrote {folder / path}")
+        return _report(folder)
+    if args.modes:
+        with edited(folder) as draft:
+            lattice = load_lattice(folder)
+            written = [p.relative_to(draft) for p in importing.write_modes(folder, lattice, recipe, draft)]
         for path in written:
             print(f"wrote {folder / path}")
         return _report(folder)
@@ -211,7 +270,9 @@ def _import(args) -> int:
             f"from {designs_folder(folder, recipe)}"
         )
     else:
-        changes = importing.update_machine(folder, assembled, write=args.write, devices=args.devices)
+        changes = importing.update_machine(
+            folder, assembled, write=args.write, devices=args.devices, given=renamed
+        )
         if not changes:
             print(f"{folder}: the lattice files match the design files")
         else:
@@ -227,9 +288,26 @@ def _import(args) -> int:
                 if args.write
                 else "nothing written; --write replaces the lattice files, --devices also the device files"
             )
+        if modes := importing.mode_changes(folder, load_lattice(folder), recipe):
+            print(f"{folder}: settings/ differ from the design files (--modes writes them):")
+            print("\n".join(f"  {change}" for change in modes))
         if not reached:
             print(f"{_NOT_MATCHED}: --write would refuse these strengths")
     return _report(folder) if reached else 1
+
+
+def _renames(given: list[str]) -> dict[tuple[str, str], str]:
+    """``--renamed branch/old=new``, as ``(branch, new name)`` to the old name."""
+    renamed = {}
+    for text in given:
+        where, _, new = text.partition("=")
+        branch, _, old = where.partition("/")
+        if not (branch and old and new):
+            raise ValueError(f"--renamed takes branch/old=new, not {text!r}")
+        if (branch, new) in renamed:
+            raise ValueError(f"--renamed gives {branch}/{new} to two occurrences")
+        renamed[(branch, new)] = old
+    return renamed
 
 
 def _pulses(args) -> int:
@@ -266,6 +344,24 @@ def _pulses(args) -> int:
             )
             print(f"  {which}: {kicks} (mrad of {program.kicks[0].parameter})")
     return _report(folder) if args.solve else 0
+
+
+def _sources(args) -> int:
+    from .sources import sources_report
+    from .tools import ToolError, ask, compared
+
+    machine = load_machine(args.folder)
+    if not args.ask:
+        print(f"{machine.lattice.name}: " + "\n".join(sources_report(args.folder, machine)))
+        return 0
+    for name in args.ask:
+        try:
+            answer = ask(machine, name)
+        except ToolError as error:
+            print(f"error: {error}", file=sys.stderr)
+            return 1
+        print("\n".join(compared(machine, name, answer)))
+    return 0
 
 
 def _report(folder: Path) -> int:

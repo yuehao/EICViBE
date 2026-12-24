@@ -20,13 +20,12 @@ field; its knife is an aperture on each traversal, from each beam's side.
 """
 
 import fnmatch
-import hashlib
 import itertools
 import math
 import re
 import tempfile
 from collections import Counter
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from importlib.metadata import version
 from pathlib import Path
@@ -39,6 +38,7 @@ from eicvibe.domain.lattice import (
     ElementKind,
     Lattice,
     LatticeBuilder,
+    PlacedElement,
     adopt_ids,
     derived_id,
     diff,
@@ -54,8 +54,18 @@ from eicvibe.domain.machine import (
 )
 from eicvibe.domain.machine.generate import NOT_BPMS
 from eicvibe.geometry.floor import Frame, floor_geometry, rotation_y
-from eicvibe.store import FileError, edited, load_lattice, update_names, write_machine
-from eicvibe.store.beams import DeliveredBeam, file_source, write_beam
+from eicvibe.store import (
+    FileError,
+    Setting,
+    edited,
+    load_lattice,
+    mode_names,
+    mode_values,
+    update_names,
+    update_settings,
+    write_machine,
+)
+from eicvibe.store.beams import DeliveredBeam, file_source, with_optics, write_beam
 from eicvibe.store.device_files import add_bpms, rename_references
 from eicvibe.store.lattice_files import write_lattice
 from eicvibe.store.machine import write_index
@@ -64,6 +74,7 @@ from eicvibe.store.recipe import (
     IMPORT_FILE,
     FloorTie,
     Fork,
+    InPlace,
     MarkerAfter,
     Place,
     Recipe,
@@ -167,6 +178,8 @@ def assemble(
             for definition in {p.definition.id for p in cavities}:
                 builder.update_element(definition, RFP={"voltage": source.rf_voltage / len(cavities)})
     correct(builder, draft, recipe.elements)
+    for change in recipe.in_place:
+        fit_in_place(builder, change)
     lattice = builder.build()
     if recipe.floor is not None:
         lattice = _floor_from(builder, lattice, recipe.floor)
@@ -194,6 +207,58 @@ def correct(
             raise ValueError(f"{IMPORT_FILE}: {where or 'elements'}: {pattern!r} matches no element")
         for name in matched:
             builder.update_element(name, **groups)
+
+
+def fit_in_place(builder: LatticeBuilder, change: InPlace) -> None:
+    """Give elements another length about their middles, or take them out, with every other element where
+    it is: the drifts beside each take the difference (the one before it, where it is taken out).
+
+    A drift placed elsewhere too gets a definition of its own here, named as its occurrence."""
+    lattice = builder.build()
+    where = f"{IMPORT_FILE}: in_place: {change.elements}"
+    matched = {e.id for e in lattice.elements if fnmatch.fnmatchcase(e.name, change.elements)}
+    if not matched:
+        raise ValueError(f"{where} matches no element")
+    placed = Counter(o.element for b in lattice.branches for o in b.occurrences)
+    drifts: dict[str, tuple[str, PlacedElement, float]] = {}  # by occurrence: two magnets may share one
+
+    def take(branch: str, magnet: PlacedElement, beside: PlacedElement | None, by: float) -> None:
+        if beside is None or beside.kind is not ElementKind.DRIFT:
+            raise ValueError(f"{where}: {branch}/{magnet.name} has no drift beside it to take the difference")
+        _, _, before = drifts.get(beside.id, (branch, beside, 0.0))
+        drifts[beside.id] = (branch, beside, before + by)
+
+    for branch in lattice.branches:
+        line = lattice.layout(branch.id).placements
+        for k, magnet in enumerate(line):
+            if magnet.definition.id not in matched:
+                continue
+            before = line[k - 1] if k else None
+            if change.remove:
+                take(branch.name, magnet, before, magnet.length)
+                builder.remove(magnet.id)
+                continue
+            half = (magnet.length - change.length) / 2
+            take(branch.name, magnet, before, half)
+            take(branch.name, magnet, line[k + 1] if k + 1 < len(line) else None, half)
+    for branch_name, drift, by in drifts.values():
+        length = round(drift.length + by, 12)
+        if length < 0:
+            raise ValueError(f"{where}: no room: {branch_name}/{drift.name} is {-length * 1e3:.3g} mm short")
+        definition = drift.definition
+        if placed[definition.id] == 1:
+            builder.update_element(definition.id, length=length)
+            continue
+        groups = definition.model_dump(exclude={"id", "name", "kind", "length", "tags"}, exclude_none=True)
+        own = f"{branch_name}.{drift.name}"
+        builder.define(own, definition.kind, length=length, tags=definition.tags, **groups)
+        builder.update_occurrence(drift.id, element=own)
+        placed[definition.id] -= 1
+    for element in matched:
+        if change.remove:
+            builder.remove_element(element)
+        else:
+            builder.update_element(element, length=change.length)
 
 
 def on_floor(lattice: Lattice, recipe: Recipe) -> Lattice:
@@ -245,15 +310,16 @@ def _tied_start(lattice: Lattice, tie: FloorTie) -> Frame:
 
 
 def stage_bmad(folder: str | Path, recipe: Recipe | None = None, *, tools=None) -> dict:
-    """Stage the recipe's Bmad designs as the MAD-X files its branches read, through Bmad's own writer,
-    corrected (ADR 0002). Returns each conversion, by Bmad file."""
+    """Stage the recipe's Bmad designs as the MAD-X files its branches and modes read, through Bmad's own
+    writer, corrected (ADR 0002). Returns each conversion, by Bmad file."""
     from .bmad import bmad_to_madx
 
     folder = Path(folder)
     recipe = recipe or recipe_of(folder)
     designs = designs_folder(folder, recipe)
     conversions = {}
-    for source in recipe.branches.values():
+    modes = [strengths for mode in recipe.modes.values() for strengths in mode.strengths]
+    for source in (*recipe.branches.values(), *modes):
         if source.bmad is not None:
             (designs / source.file).parent.mkdir(parents=True, exist_ok=True)
             conversions[source.bmad] = bmad_to_madx(designs / source.bmad, designs / source.file, tools=tools)
@@ -263,7 +329,9 @@ def stage_bmad(folder: str | Path, recipe: Recipe | None = None, *, tools=None) 
 # -- the naming and device files ------------------------------------------------------------------
 
 
-def describe(assembled: Assembled | Lattice, recipe: Recipe) -> MachineDescription:
+def describe(
+    assembled: Assembled | Lattice, recipe: Recipe, ramps: Iterable[RampProfile] = ()
+) -> MachineDescription:
     """The naming rules and devices a folder starts with: the recipe's areas, series and shared magnets.
 
     Every magnet is on a power circuit; the kinds of a branch's ``series`` are wired in strings
@@ -302,6 +370,7 @@ def describe(assembled: Assembled | Lattice, recipe: Recipe) -> MachineDescripti
         series=dict(recipe.devices.series),
         shared=shared,
         names={lattice.placement(n, branch=b).id: eic for (b, n), eic in given.items()},
+        ramps=ramps,
     )
 
 
@@ -322,7 +391,8 @@ def repository(recipe: Recipe) -> NamingRepository:
 def delivered_beams(
     folder: str | Path, lattice: Lattice, recipe: Recipe | None = None
 ) -> list[DeliveredBeam]:
-    """The beams the recipe delivers at branch starts, about each branch's reference momentum."""
+    """The beams the recipe delivers at branch starts, about each branch's reference momentum, with their
+    own optics or carried to the branch's initial ones (``optics: branch``)."""
     from .parmela import read_distribution
 
     folder = Path(folder)
@@ -330,12 +400,21 @@ def delivered_beams(
     designs = designs_folder(folder, recipe)
     beams = []
     for branch, source in recipe.beams.items():
-        reference = lattice.initial_conditions(lattice.layout(branch).id).reference
+        start = lattice.initial_conditions(lattice.layout(branch).id)
+        reference = start.reference
         path = designs / source.parmela
         particles = read_distribution(path, reference_pc=reference.pc_ref, species=reference.species_ref)
+        notes = {"code": source.note}
+        if source.optics == "branch":
+            particles = with_optics(particles, start.twiss)
+            notes["optics"] = "carried from the particles' own to the branch's initial optics (import.yaml)"
         beams.append(
             DeliveredBeam(
-                branch, particles, source.charge, reference.pc_ref, file_source(path, code=source.note)
+                branch,
+                particles,
+                source.charge,
+                reference.pc_ref,
+                file_source(path, folder, **notes),
             )
         )
     return beams
@@ -350,25 +429,121 @@ def ramps(folder: str | Path, recipe: Recipe | None = None) -> list[RampProfile]
     designs = designs_folder(folder, recipe)
     return [
         read_rcs_ramp(
-            designs / r.workbook, energy_sheet=r.energy_sheet, rf_sheet=r.rf_sheet, branch=r.branch, name=name
+            designs / r.workbook,
+            energy_sheet=r.energy_sheet,
+            rf_sheet=r.rf_sheet,
+            rf_by=r.rf_by,
+            branch=r.branch,
+            name=name,
+            folder=folder,
         )
         for name, r in recipe.ramps.items()
     ]
 
 
+# -- the operating modes the designers give ---------------------------------------------------------
+
+
+def mode_settings(
+    folder: str | Path, lattice: Lattice, recipe: Recipe | None = None
+) -> dict[str, list[Setting]]:
+    """The operating modes the recipe takes from design files, by name: the strengths each file gives the
+    magnets of a branch of ``lattice`` (their Kn and Ks), by the names both have. A magnet of another
+    kind or length than the branch's is refused: the file is another line's."""
+    from .madx import import_madx
+
+    folder = Path(folder)
+    recipe = recipe or recipe_of(folder)
+    designs = designs_folder(folder, recipe)
+    out: dict[str, list[Setting]] = {}
+    for mode, source in recipe.modes.items():
+        found = out[mode] = []
+        for given in source.strengths:
+            where = f"{IMPORT_FILE}: modes: {mode}: {given.file}"
+            with tempfile.TemporaryDirectory(prefix="eicvibe-import-") as scratch:
+                design = import_madx(
+                    designs / given.file, kind=BranchKind.LINAC, name=given.branch, workdir=scratch
+                ).lattice
+            magnets = [
+                p
+                for p in design.layout(design.branches[0].id).placements
+                if fnmatch.fnmatchcase(p.name, given.names) and p.kind is not ElementKind.DRIFT
+            ]
+            if not magnets:
+                raise ValueError(f"{where}: {given.names!r} matches no magnet of it")
+            for magnet in magnets:
+                try:
+                    ours = lattice.placement(magnet.name, branch=given.branch)
+                except KeyError:
+                    raise ValueError(f"{where}: {given.branch} has no {magnet.name}") from None
+                if ours.kind is not magnet.kind or not math.isclose(ours.length, magnet.length, abs_tol=1e-9):
+                    raise ValueError(
+                        f"{where}: its {magnet.name} is a {magnet.kind.value} of {magnet.length:g} m, "
+                        f"{given.branch}'s a {ours.kind.value} of {ours.length:g} m"
+                    )
+                theirs, design_ = _strengths(magnet), _strengths(ours)
+                found += [
+                    Setting(ours.id, f"MagneticMultipoleP.{name}", theirs.get(name, 0.0))
+                    for name in sorted(theirs.keys() | design_.keys())
+                ]
+    return out
+
+
+def _strengths(placed: PlacedElement) -> dict[str, float]:
+    """A magnet's multipole strengths that are not zero, by name (Kn1, Ks0L, ...)."""
+    group = placed.element.MagneticMultipoleP
+    given = group.model_dump(exclude_none=True) if group is not None else {}
+    return {k: v for k, v in given.items() if re.fullmatch(r"K[ns]\d+L?", k) and v}
+
+
+def write_modes(
+    folder: str | Path, lattice: Lattice, recipe: Recipe, draft: Path | None = None
+) -> list[Path]:
+    """Put the operating modes the recipe takes from design files into settings/<mode>.yaml of the machine
+    folder ``folder``, or of ``draft``, a copy of it being edited: what people set there beside them stays."""
+    designs = designs_folder(folder, recipe)
+    return [
+        update_settings(
+            Path(draft or folder),
+            mode,
+            settings,
+            lattice,
+            recipe.modes[mode].description or f"The {mode} mode, from the design files (import.yaml).",
+            source={
+                s.branch: file_source(designs / (s.bmad or s.file), folder)
+                for s in recipe.modes[mode].strengths
+            },
+        )
+        for mode, settings in mode_settings(folder, lattice, recipe).items()
+    ]
+
+
+def mode_changes(folder: str | Path, lattice: Lattice, recipe: Recipe) -> list[str]:
+    """How settings/<mode>.yaml differ from the design files the recipe takes the modes from, a line each."""
+    changes = []
+    for mode, settings in mode_settings(folder, lattice, recipe).items():
+        now = mode_values(folder, mode, lattice) if mode in mode_names(folder) else {}
+        for setting in settings:
+            old = now.get((setting.occurrence, setting.parameter))
+            if old != setting.value:
+                placed = lattice.placement(setting.occurrence)
+                where = f"{lattice.branch(placed.branch_id).name}/{placed.name}"
+                was = "not there" if old is None else old
+                changes.append(f"mode {mode}: {where} {setting.parameter}: {was} -> {setting.value}")
+    return changes
+
+
 # -- the machine folder ---------------------------------------------------------------------------
 
 
-def machine_source(assembled: Assembled) -> dict:
-    """Where the lattice came from, for machine.yaml: importer, MAD-X, each file read and its SHA-256."""
+def machine_source(assembled: Assembled, folder: str | Path) -> dict:
+    """Where the lattice came from, for machine.yaml: importer, MAD-X, each file read (relative to the
+    machine folder) and its SHA-256."""
     return {
         "importer": "eicvibe.importers.machine",
         "eicvibe": version("eicvibe"),
         "madx": assembled.madx_version,
-        "files": {
-            role: {"path": str(path), "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-            for role, path in assembled.sources.items()
-        },
+        "files": {role: file_source(path, folder) for role, path in assembled.sources.items()},
         "notes": dict(Counter(f"{n.severity.value}: {n.code}" for n in assembled.notes)),
     }
 
@@ -385,30 +560,39 @@ def write_new_machine(
     (:func:`~eicvibe.store.edits.edited`): an import that fails can be run again."""
     folder = Path(folder)
     recipe = recipe or recipe_of(folder)
+    profiles = ramps(folder, recipe)
     with edited(folder) as draft:
         written = write_machine(
             draft,
             assembled.lattice,
-            description or describe(assembled, recipe),
-            source=machine_source(assembled),
+            description or describe(assembled, recipe, profiles),
+            source=machine_source(assembled, folder),
         )
         for beam in delivered_beams(folder, assembled.lattice, recipe):
             written += write_beam(draft, beam)
-        for ramp in ramps(folder, recipe):
+        for ramp in profiles:
             written += write_ramp(draft, ramp)
+        written += write_modes(folder, assembled.lattice, recipe, draft)
     return [folder / path.relative_to(draft) for path in written]
 
 
 def update_machine(
-    folder: str | Path, assembled: Assembled, *, write: bool = False, devices: bool = False
+    folder: str | Path,
+    assembled: Assembled,
+    *,
+    write: bool = False,
+    devices: bool = False,
+    given: Mapping[tuple[str, str], str] | None = None,
 ) -> tuple[Change, ...]:
     """What a fresh import changes in ``folder``'s lattice files; with ``write``, apply it.
 
     The import keeps the ids of every element, occurrence and branch whose name it keeps, or that it
-    only renamed (:func:`renamed_occurrences`), so devices stay attached. Writing replaces the lattice
-    files and the provenance in machine.yaml; naming, device, settings and route files are left as
-    people edited them, unless ``devices``: then their references follow the renamed occurrences,
-    and instruments the import adds become BPMs (:func:`update_devices`).
+    only renamed (:func:`renamed_occurrences`), so devices stay attached. ``given`` says which
+    occurrences the design renamed that this cannot see, ``(branch, new name)`` to the old name: a line
+    renumbered, whose old names are now other magnets'. Writing replaces the lattice files and the
+    provenance in machine.yaml; naming, device, settings and route files are left as people edited
+    them, unless ``devices``: then their references follow the renamed occurrences, and instruments
+    the import adds become BPMs (:func:`update_devices`).
 
     All of it is written, or none (:func:`~eicvibe.store.edits.edited`). A FileError says what the new
     lattice files would leave without its magnet: edit that file for them first, then import again.
@@ -416,16 +600,38 @@ def update_machine(
     folder = Path(folder)
     old = load_lattice(folder)
     renamed = renamed_occurrences(old, assembled.lattice)
+    renamed |= _checked(folder, old, assembled.lattice, given or {})
     new = adopt_ids(assembled.lattice, old, renamed)
     changes = diff(old, new)
     if write:
         with edited(folder) as draft:
             if devices:
                 update_devices(draft, old, new, renamed)
-            write_index(draft, new, machine_source(assembled))
+            write_index(draft, new, machine_source(assembled, folder))
             write_lattice(new, draft)
             update_names(draft)  # the EIC names, by the naming files people keep
     return changes
+
+
+def _checked(
+    folder: Path, old: Lattice, new: Lattice, renamed: Mapping[tuple[str, str], str]
+) -> Mapping[tuple[str, str], str]:
+    """The renamed occurrences an import is given: both names there, of one kind, each once."""
+    for (branch, name), was in renamed.items():
+        kinds = []
+        for lattice, wanted, which in ((old, was, "the folder"), (new, name, "the import")):
+            try:
+                kinds.append(lattice.placement(wanted, branch=branch).kind)
+            except KeyError:
+                raise FileError(folder, f"renamed: {which} has no {branch}/{wanted}") from None
+        if kinds[0] is not kinds[1]:
+            raise FileError(
+                folder, f"renamed: {branch}/{was} is a {kinds[0].value}, {branch}/{name} a {kinds[1].value}"
+            )
+    twice = [k for k, n in Counter((branch, was) for (branch, _), was in renamed.items()).items() if n > 1]
+    if twice:
+        raise FileError(folder, f"renamed: {'/'.join(twice[0])} has two new names")
+    return renamed
 
 
 def renamed_occurrences(old: Lattice, new: Lattice) -> dict[tuple[str, str], str]:

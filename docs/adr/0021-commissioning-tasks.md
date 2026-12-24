@@ -24,7 +24,7 @@ On 2026-11-11 the user asked to keep the layout as the machine's and to give eac
 
 1. **A commissioning task is a file, `tasks/<name>.yaml`**, beside the layout, edited and reviewed like the machine's other files (`eicvibe.store.tasks`). Its parts:
    - `kind`: `transport` (shots along a path, one pass each), `ring` (a ring turning), or `ramp` (a ring that ramps by its profile).
-   - `engine`, `fidelity`, `effects`, `mode` (an operating mode's settings) and `errors` (an error spec file). Without `effects`, a ring's run has the RF and, for electrons and positrons, synchrotron radiation, whether it ramps or not; `effects: [longitudinal]` turns the radiation off (amended 2026-11-11, ADR 0013).
+   - `engine`, `fidelity`, `effects`, `mode` (an operating mode's settings; without it, the mode the routes give its branches, and `design` for the lattice's own: ADR 0005, 2026-12-22) and `errors` (an error spec file). Without `effects`, a ring's run has the RF and, for electrons and positrons, synchrotron radiation, whether it ramps or not; `effects: [longitudinal]` turns the radiation off (amended 2026-11-11, ADR 0013).
    - Transport: `path`, its `branches` in beam order, with `stored`, `turns` and `accelerated` stated by the task, never read from `routes.yaml`; `shots` and `rate`.
    - Ring and ramp: `ring`, `turns`, and `ramp` (the profile) for a ramp.
    - `beam`, one of:

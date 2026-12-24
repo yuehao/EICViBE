@@ -15,8 +15,17 @@ import numpy as np
 
 from eicvibe.domain.machine.registry import DeviceType
 from eicvibe.engines import engine as find_engine
-from eicvibe.engines.contracts import Effect, OpticsRequest, OpticsResult, Options, OrbitRequest, OrbitResult
+from eicvibe.engines.contracts import (
+    Computation,
+    Effect,
+    OpticsRequest,
+    OpticsResult,
+    Options,
+    OrbitRequest,
+    OrbitResult,
+)
 from eicvibe.engines.model import initial_conditions
+from eicvibe.engines.worker import EngineWorker
 from eicvibe.va.settings import MachineSettings
 
 #: The parameters a corrector sets in each plane: a horizontal kick (Kn0L) or a vertical one (Ks0L).
@@ -54,11 +63,20 @@ class Knob:
         return 1e-4 * max(abs(value), 1.0)
 
 
+def _for_optics(options: Options, name: str) -> Options:
+    """``options`` for engine ``name``'s optics: TrackPad's are 4D (its orbits and tracking are 6D)."""
+    gaps = find_engine(name).capabilities().computation_gaps.get(Computation.OPTICS, frozenset())
+    if not gaps & options.effects:
+        return options
+    return Options(**(options.model_dump() | {"effects": options.effects - gaps}))
+
+
 class MachineModel:
     """One branch of a machine as it is set, in an engine session.
 
     ``live`` are the channels' values now (written on top of the mode's); ``changes`` in the
-    methods are further channel values, taken back afterwards.
+    methods are further channel values, taken back afterwards. The engine computes in this process, or
+    in ``worker``'s: a server's, whose threads TrackPad's Julia cannot run in.
     """
 
     def __init__(
@@ -69,6 +87,7 @@ class MachineModel:
         *,
         engine: str = "xsuite",
         options: Options | None = None,
+        worker: EngineWorker | None = None,
     ) -> None:
         lattice = settings.lattice
         self.settings, self.lattice = settings, lattice
@@ -82,14 +101,16 @@ class MachineModel:
         self.options = Options(
             **(options.model_dump() | {"effects": options.effects - {Effect.QUANTUM_EXCITATION}})
         )
+        self.optics_options = _for_optics(self.options, engine)
+        """What the optics are computed with: the options, without the effects the engine's optics lack."""
         here = {p.id for p in self.layout.placements}
         self._here = here
         self.position = {p.id: p.s_exit for p in self.layout.placements}
         self.order = {p.id: i for i, p in enumerate(self.layout.placements)}
         values = {k: v for k, v in settings.start_values(self.live).items() if k[0] in here}
-        self._engine = find_engine(engine)
         self.engine = engine
-        self._session = self._engine.open(lattice, self.branch, self.options, values)
+        opens = worker.open_session if worker is not None else find_engine(engine).open
+        self._session = opens(lattice, self.branch, self.options, values)
         self.initial = None if self.periodic else initial_conditions(lattice, self.branch)
         self.bpms = sorted(
             (
@@ -170,7 +191,7 @@ class MachineModel:
         if not self.periodic and self.initial is None:
             raise ValueError(f"{self.name} is a line without initial conditions: no optics")
         with self.changed(changes or {}):
-            return self._session.optics(OpticsRequest(options=self.options, initial=self.initial))
+            return self._session.optics(OpticsRequest(options=self.optics_options, initial=self.initial))
 
     def close(self) -> None:
         self._session.close()

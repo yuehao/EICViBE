@@ -4,7 +4,7 @@ Bmad reads its lattice (CALLs, overlays, superposition, expressions) and
 writes it as MAD-X (``bmad_to_mad_sad_elegant``), which
 :func:`~eicvibe.importers.madx.import_madx` then imports: Bmad is the
 authority on its own language, as MAD-X is on its own (ADR 0002). The writer
-loses three things on the way, which :func:`bmad_to_madx` puts back:
+loses four things on the way, which :func:`bmad_to_madx` puts back:
 
 - **Elements superimposed on a pipe.** Bmad makes each overlap a slave of
   two lords, the pipe and the element (``LTR_PIP01\\LTR_QUA01``), and the
@@ -22,6 +22,10 @@ loses three things on the way, which :func:`bmad_to_madx` puts back:
   give a beam on the axis px = -a (checked with Tao and MAD-X 5.09). The
   angle's sign is corrected. The writer's ``XROTATION = -y_pitch`` and
   ``SROTATION = tilt`` are right.
+- **A bend whose field is not its curvature's** (Bmad's ``DG``). MAD-X's
+  ``K0`` is the bend's whole dipole field; the writer gives it the offset
+  alone, and twice, which would all but switch the magnet off. It becomes
+  ``G + DG`` again, both read with Tao.
 
 A monitor that a zero-length element splits (a marker at its centre) keeps
 its name on its first piece, which ends where the marker is; the rest is a
@@ -39,7 +43,7 @@ import shutil
 import subprocess
 import tempfile
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -132,12 +136,15 @@ def _stage(folder: Path, stage: Path, sources: Sequence[str]) -> None:
             shutil.copy(path, stage / path.name)
 
 
-def _tao_rows(stage: Path, lattice: str, columns: Sequence[str], tools: BmadTools) -> list[dict]:
-    """Tao's ``lat_list`` of ``columns``, run in ``stage`` on its file ``lattice``."""
+def _tao_rows(
+    stage: Path, lattice: str, columns: Sequence[str], tools: BmadTools, which: str = "*"
+) -> list[dict]:
+    """Tao's ``lat_list`` of ``columns`` for the elements ``which``, run in ``stage`` on its file
+    ``lattice``."""
     # One column a list: Tao puts a name on a line of its own and wraps long lines.
     names = [f"eicvibe_{i}.txt" for i in range(len(columns))]
     commands = [
-        f"python -write {name} lat_list -track_only 1@0>>*|model {column}"
+        f"python -write {name} lat_list -track_only 1@0>>{which}|model {column}"
         for name, column in zip(names, columns, strict=True)
     ]
     (stage / "eicvibe.tao").write_text("\n".join(commands) + "\n")
@@ -198,6 +205,10 @@ def bmad_to_madx(
             )
         elements = _elements(stage, source.name, tools)
         _same_layout(before, elements, pipes)
+        bends = {}
+        if any(e.key == "sbend" for e in elements):
+            rows = _tao_rows(stage, source.name, ("ele.name", "ele.g", "ele.dg"), tools, "sbend::*")
+            bends = {r["ele.name"].upper().replace("#", "_"): (r["ele.g"], r["ele.dg"]) for r in rows}
         run = subprocess.run(
             [str(tools.converter), "-madx", "-noaperture", source.name],
             cwd=stage,
@@ -212,6 +223,7 @@ def bmad_to_madx(
         text = written.read_text()
     text = _readouts(text, elements, notes)
     text = _pitch_signs(text, notes)
+    text = _bend_fields(text, bends, notes)
     for lords in sorted({e.name for e in elements if "\\" in e.name}):
         notes.append(
             ImportNote(
@@ -340,6 +352,35 @@ def _pitch_signs(text: str, notes: list[ImportNote]) -> str:
                 "bmad-patch-pitch",
                 ", ".join(corrected),
                 "YROTATION = x_pitch: the writer wrote -x_pitch, which MAD-X applies as the opposite pitch",
+            )
+        )
+    return text
+
+
+def _bend_fields(text: str, bends: Mapping[str, tuple[float, float]], notes: list[ImportNote]) -> str:
+    """``K0 = G + DG``, the whole field: the writer gives a bend ``DG`` plus the dipole of its multipoles,
+    which holds ``DG`` too, and leaves ``G`` out. ``bends``: each bend's G and DG (1/m), from Tao."""
+    corrected = []
+
+    def whole(match: re.Match) -> str:
+        name, written = match.group(1).upper(), float(match.group(3))
+        if name not in bends:
+            raise RuntimeError(
+                f"{match.group(1)}: the writer gives it k0 = {written:g}, and Tao has no such bend"
+            )
+        g, dg = bends[name]
+        if math.isclose(written, g + dg, rel_tol=1e-9):
+            return match.group(0)  # a writer that gives the whole field
+        corrected.append(f"{match.group(1)} ({dg:+.6g} on {g:.6g} 1/m)")
+        return f"{match.group(1)}{match.group(2)}{g + written - dg!r}"
+
+    text = re.sub(r"(?m)^([\w.]+)(: sbend\b[^;]*?\bk0 = )\s*([-+0-9.Ee]+)", whole, text)
+    if corrected:
+        notes.append(
+            ImportNote(
+                "bmad-bend-field",
+                ", ".join(corrected),
+                "K0 = G + DG, the bend's whole field: the writer wrote the offset DG alone, twice",
             )
         )
     return text

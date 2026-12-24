@@ -10,7 +10,7 @@ import { swatch } from "../model/kinds";
 import type { MachineEntry } from "../api/va";
 import type { Auth } from "./Auth";
 import { Setpoints } from "./Setpoints";
-import { BeyondLimits, SourceBadge } from "./SupplyMarks";
+import { BeyondLimits, RecordLink, SourceBadge } from "./SupplyMarks";
 
 interface Props {
   digest: string;
@@ -212,6 +212,19 @@ export function Inspector({ digest, occurrence, branchName, describe, onGo, onGo
         </section>
       ) : null}
 
+      {detail.records?.length ? (
+        <section>
+          <h3>Records</h3>
+          <ul className="records">
+            {detail.records.map((record) => (
+              <li key={`${record.source}#${record.record ?? ""}`}>
+                <RecordLink record={record} />
+              </li>
+            ))}
+          </ul>
+        </section>
+      ) : null}
+
       <section>
         <h3>Floor</h3>
         <table className="kv poses">
@@ -279,6 +292,23 @@ function PowerCircuit({ power, detail, describe }: { power: Power; detail: Occur
           {power.transfer ? (
             <div>
               {power.transfer.summary} <SourceBadge source={power.transfer.source} />
+              {power.transfer.recorded ? (
+                <div className="muted">
+                  from <RecordLink record={power.transfer.recorded} />
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+          {power.limits ? (
+            <div className="muted">
+              limits {formatNumber(power.limits[0]!, 4)} … {formatNumber(power.limits[1]!, 4)} {power.transfer?.engineering_unit ?? ""}
+              {power.limits_recorded ? (
+                <>
+                  , from <RecordLink record={power.limits_recorded} />
+                </>
+              ) : (
+                ", assumed"
+              )}
             </div>
           ) : null}
           {power.design_current != null && power.beyond && power.limits ? (

@@ -29,7 +29,7 @@ import { Splitter } from "./components/Splitter";
 import { TopBar } from "./components/TopBar";
 import { useColorScheme } from "./components/useCanvas";
 import { branchModel, branchOrder, type BranchModel } from "./model/branch";
-import { isRoute, routeModel, targetIn, type RouteModel, type RouteSummary } from "./model/route";
+import { isRoute, ownMode, routeModel, targetIn, type RouteModel, type RouteSummary } from "./model/route";
 import { createStore, sameTarget, type Target } from "./model/store";
 import { parseHash, updateHash } from "./model/urlState";
 import { clampRange, createZoomHistory, type SRange, type View2D } from "./model/viewport";
@@ -86,7 +86,7 @@ export function App() {
   });
   const { auth, dialog } = useAuth(vaOn);
   // The optional local model (ADR 0009): its features show only when the server has one that answers.
-  const aiStatus = useAi();
+  const aiStatus = useAi(auth.me?.name);
 
   const hover = useMemo(() => createStore<Target | null>(null, sameTarget), []);
   const range = useMemo(() => createStore<SRange | null>(null, sameRange), []);
@@ -488,6 +488,7 @@ export function App() {
                   occurrence: selectedId,
                   engine: shown.engine ?? "xsuite",
                   fidelity: shown.fidelity ?? "standard",
+                  mode: shown.mode ?? null,
                   run: machine?.run ?? null,
                   machine: machine?.id ?? null,
                 };
@@ -549,6 +550,7 @@ export function App() {
                   initialEngine={initial.engine}
                   initialFidelity={initial.fidelity}
                   modes={summary.modes ?? []}
+                  ownMode={ownMode(summary, current)}
                   initialMode={initial.mode}
                   onSelect={onLinearSelect}
                   onChoice={onOpticsChoice}

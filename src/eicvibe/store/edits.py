@@ -23,6 +23,7 @@ PARTS = (
     "naming.yaml",
     "routes.yaml",
     "import.yaml",
+    "sources.yaml",
     "lattice",
     "devices",
     "settings",

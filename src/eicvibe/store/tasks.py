@@ -145,7 +145,11 @@ class Task(_Model):
         "quantum_excitation); by default the RF, and synchrotron radiation for electrons and positrons "
         "(not protons or ions), whether the ring ramps or not. [longitudinal] turns the radiation off",
     )
-    mode: str | None = Field(None, description="An operating mode's settings: settings/<mode>.yaml")
+    mode: str | None = Field(
+        None,
+        description="An operating mode's settings: settings/<mode>.yaml, or design (the lattice's own); by "
+        "default the mode of the routes through its branches, where they have the same one",
+    )
     errors: str | None = Field(None, description="An error spec (YAML), relative to the machine folder")
     path: TaskPath | None = Field(None, description="transport: the branches the shots go along")
     shots: PositiveInt | None = Field(None, description="transport: how many")
@@ -184,6 +188,16 @@ class Task(_Model):
             if any(e.do == "ramp" for e in self.events) and self.kind != "ramp":
                 raise ValueError("a ramp event is a ramp task's")
         return self
+
+    @property
+    def branches(self) -> tuple[str, ...]:
+        """Every branch it names, its beam's way through them: its path, or its ring and the lines its beam
+        comes by and leaves into."""
+        named = [*(self.path.branches if self.path else ())]
+        named += self.injection.path if self.injection else ()
+        named += [self.ring] if self.ring else []
+        named += [self.extraction.into] if self.extraction else []
+        return tuple(dict.fromkeys(named))
 
 
 #: What a BPM whose electronics declare nothing offers: every turn, as many as the run keeps.

@@ -2,7 +2,7 @@
 
     eicvibe-virtual ring MACHINE --branch bar --out runs/bar1 [--turns N] [--kick-x RAD] [--kick-every N]
                     [--set rfc:RFP.voltage=120e3] [--engine trackpad] [--fidelity standard] [--particles 100]
-                    [--errors errors.yaml] [--ramp-at TURN]
+                    [--mode MODE] [--errors errors.yaml] [--ramp-at TURN] [--no-pulses]
     eicvibe-virtual route MACHINE --route bar --out runs/bar-route [--mode MODE] [--shots N] [--rate 2]
                     [--errors errors.yaml]
     eicvibe-virtual route LATTICE --through ltr,rcs --out runs/direct
@@ -13,10 +13,12 @@
 ``ring`` tracks until N turns (or Ctrl-C), recording every BPM every turn into
 the run folder, with the magnets', supplies' and BPMs' errors of ``--errors``
 (a YAML or JSON :class:`~.errors.ErrorSpec`, ADR 0011), and from turn ``--ramp-at`` ramps the ring
-as the machine folder's ramp profile says (ramps/, ADR 0013); ``route`` sends shots along a route of
-the machine's ``routes.yaml`` (or through the branches given), recording every BPM every
-shot; ``show`` reads a run's folder, also while the run goes on; ``export``
-writes turns (or shots) to a file: HDF5, EICViBE's own (``read_hdf5``), or for
+as the machine folder's ramp profile says (ramps/, ADR 0013). A ring whose kickers the folder pulses
+(pulses/, ADR 0019) takes its bunches down the lines before it, unless ``--no-pulses``. ``route`` sends
+shots along a route of the machine's ``routes.yaml`` (or through the branches given), recording every
+BPM every shot. Each starts at the settings of the operating mode its route is run with (routes.yaml), the
+lattice's own where it has none, or ``--mode``'s; ``show`` reads a run's folder, also while the run goes
+on; ``export`` writes turns (or shots) to a file: HDF5, EICViBE's own (``read_hdf5``), or for
 a ``.sdds`` file (or ``--format sdds``) the SDDS turn-by-turn layout, which
 tools made for SDDS files read.
 """
@@ -30,6 +32,7 @@ from pathlib import Path
 import numpy as np
 
 from eicvibe.diagnostics import amplitudes, closed_orbit, tune, write_hdf5, write_sdds
+from eicvibe.domain.lattice import mode_of, own_mode
 from eicvibe.engines.contracts import Fidelity
 from eicvibe.engines.remote import EngineHost
 
@@ -37,6 +40,12 @@ from .errors import ErrorSpec, MachineErrors
 from .history import BpmHistory
 from .ring import Beam, RingRun
 from .route import RouteRun
+from .transfer import delivered_at, ring_transfer, tracked_branches
+
+MODE_HELP = (
+    "an operating mode's settings, settings/<mode>.yaml, or design: the lattice's own; by default the mode "
+    "its route is run with (routes.yaml)"
+)
 
 
 def _plain(data):
@@ -82,17 +91,22 @@ def _settings(lattice, branches: list[str], items: list[str]) -> dict[tuple[str,
     return values
 
 
-def _values(args: argparse.Namespace, lattice, branches: list[str]) -> dict[tuple[str, str], float]:
-    """The settings a run starts with: an operating mode's (settings/<mode>.yaml), then each --set."""
-    values = {}
-    if args.mode:
-        from eicvibe.store import is_machine, read_settings
+def _values(
+    args: argparse.Namespace, lattice, branches: list[str], own: str | None
+) -> dict[tuple[str, str], float]:
+    """The settings a run starts with: an operating mode's (settings/<mode>.yaml: --mode's, or by default
+    its route's ``own``), then each --set."""
+    from eicvibe.store import is_machine, mode_values
 
+    values, mode = {}, mode_of(args.mode, own)
+    if mode is not None:
         if not is_machine(args.machine):
-            raise SystemExit("--mode needs a machine folder, whose settings/ holds the modes")
-        values = {
-            (s.occurrence, s.parameter): s.value for s in read_settings(args.machine, args.mode, lattice)
-        }
+            raise SystemExit(f"mode {mode} needs a machine folder, whose settings/ holds the modes")
+        try:
+            values = mode_values(args.machine, mode, lattice, branches)
+        except ValueError as error:
+            raise SystemExit(str(error)) from None
+        print(f"operating mode {mode}" + ("" if args.mode else ", the route's"), flush=True)
     return values | _settings(lattice, branches, args.set)
 
 
@@ -109,6 +123,19 @@ def _ramp(path: Path, branch: str):
 
     ramps = read_ramps(path) if is_machine(path) else {}
     return next((r for r in ramps.values() if r.branch == branch), None)
+
+
+def _pulsed(path: Path, lattice, branch: str, routes: list) -> dict:
+    """The run's ``pulses``, ``route`` and ``delivered`` arguments: a machine folder's for a ring whose
+    kickers it pulses (none for a lattice file, or a ring without)."""
+    from eicvibe.store import is_machine, read_pulses
+
+    pulses = read_pulses(path) if is_machine(path) else {}
+    mine = next((p for p in pulses.values() if p.branch == lattice.branch(branch).name), None)
+    try:
+        return ring_transfer(lattice, branch, mine, {r.name: r for r in routes}, _beams(path))
+    except ValueError as error:
+        raise SystemExit(f"{error}; --no-pulses runs {branch} without them") from None
 
 
 def _load(path: Path):
@@ -136,18 +163,13 @@ def _load(path: Path):
     return lattice, registry, list(read_routes_file(path.with_name(f"{stem}_routes.yaml"), lattice))
 
 
-def _delivered(beams: dict, lattice, route):
-    """The beam delivered where a route starts, if one is: at its first branch's start."""
-    first = route.segments[0]
-    beam = beams.get(lattice.branch(first.branch).name)
-    if beam is not None and lattice.layout(first.branch).placements[0].id == first.start:
+def _say_delivered(beam) -> None:
+    if beam is not None:
         print(
             f"shooting the beam delivered at {beam.branch} ({len(beam.particles)} particles, "
             f"{beam.charge * 1e9:.3g} nC)",
             flush=True,
         )
-        return beam
-    return None
 
 
 def _host(command: str | None) -> EngineHost | None:
@@ -156,7 +178,9 @@ def _host(command: str | None) -> EngineHost | None:
 
 
 def ring(args: argparse.Namespace) -> None:
-    lattice, registry, _ = _load(args.machine)
+    lattice, registry, routes = _load(args.machine)
+    pulsed = _pulsed(args.machine, lattice, args.branch, routes) if args.pulses else {}
+    branches = tracked_branches(lattice, args.branch, pulsed.get("route"))
     run = RingRun(
         lattice,
         args.branch,
@@ -168,13 +192,23 @@ def ring(args: argparse.Namespace) -> None:
         ramp_turns=args.ramp_turns,
         buffer_turns=args.buffer,
         slow_period=args.slow,
-        values=_values(args, lattice, [args.branch]),
+        values=_values(
+            args,
+            lattice,
+            branches,
+            pulsed["route"].mode if pulsed.get("route") else own_mode(lattice, routes, [args.branch]),
+        ),
         registry=registry,
         turns=args.turns,
         ramp=_ramp(args.machine, args.branch) if args.ramp_at is not None else None,
         host=_host(args.host),
-        **_errors(args.errors, lattice, [args.branch], registry),
+        **pulsed,
+        **_errors(args.errors, lattice, branches, registry),
     )
+    if pulsed and pulsed["pulses"].injection is not None:
+        way = ", ".join(pulsed["route"].branches)
+        print(f"injecting along the route {pulsed['route'].name} ({way}), on its pulses", flush=True)
+        _say_delivered(pulsed["delivered"])
     if args.ramp_at is not None and run.ramp_profile is None:
         raise SystemExit(f"{args.machine} has no ramp profile for {args.branch} (ramps/)")
     stopping = False
@@ -223,13 +257,18 @@ def route(args: argparse.Namespace) -> None:
 
     lattice, registry, routes = _load(args.machine)
     if args.through:
-        chosen = route_through(lattice, args.route or "route", args.through.split(","))
+        through = args.through.split(",")
+        chosen = route_through(
+            lattice, args.route or "route", through, mode=own_mode(lattice, routes, through)
+        )
     else:
         named = {r.name: r for r in routes}
         if args.route not in named:
             known = ", ".join(named) or "none; give --through BRANCH,BRANCH,..."
             raise SystemExit(f"no route {args.route!r} in {args.machine} (routes: {known})")
         chosen = named[args.route]
+    delivered = delivered_at(lattice, chosen, _beams(args.machine))
+    _say_delivered(delivered)
     run = RouteRun(
         lattice,
         chosen,
@@ -238,10 +277,10 @@ def route(args: argparse.Namespace) -> None:
         fidelity=Fidelity(args.fidelity),
         beam=Beam(particles=args.particles),
         rate=args.rate,
-        values=_values(args, lattice, [s.branch for s in chosen.segments]),
+        values=_values(args, lattice, [s.branch for s in chosen.segments], chosen.mode),
         registry=registry,
         shots=args.shots,
-        delivered=_delivered(_beams(args.machine), lattice, chosen),
+        delivered=delivered,
         host=_host(args.host),
         **_errors(args.errors, lattice, [s.branch for s in chosen.segments], registry),
     )
@@ -428,7 +467,14 @@ def main(argv: list[str] | None = None) -> None:
         default=None,
         help="ramp the ring at this turn, as the machine folder's ramp profile says (ramps/; Xsuite)",
     )
-    r.add_argument("--mode", default=None, help="an operating mode's settings, settings/<mode>.yaml")
+    r.add_argument(
+        "--no-pulses",
+        dest="pulses",
+        action="store_false",
+        help="leave the ring's pulsed kickers (the machine folder's pulses/) out: a bunch matched to the "
+        "ring instead of one injected down the lines before it",
+    )
+    r.add_argument("--mode", default=None, help=MODE_HELP)
     r.add_argument("--set", action="append", default=[], help="OCCURRENCE:Group.parameter=value")
     r.add_argument(
         "--errors", type=Path, default=None, help="the machine's errors: an ErrorSpec, YAML or JSON"
@@ -447,7 +493,7 @@ def main(argv: list[str] | None = None) -> None:
     o.add_argument(
         "--shots", type=int, default=None, help="stop after this many shots; default: until Ctrl-C"
     )
-    o.add_argument("--mode", default=None, help="an operating mode's settings: settings/<mode>.yaml")
+    o.add_argument("--mode", default=None, help=MODE_HELP)
     o.add_argument("--set", action="append", default=[], help="OCCURRENCE:Group.parameter=value")
     o.add_argument(
         "--errors", type=Path, default=None, help="the machine's errors: an ErrorSpec, YAML or JSON"

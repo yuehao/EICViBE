@@ -1,6 +1,7 @@
 """The EIN's magnets' transfer functions and supplies' limits, from its parameter databases, by its
 recipe's rules (ADR 0014, ADR 0020)."""
 
+import hashlib
 import os
 import shutil
 from pathlib import Path
@@ -63,7 +64,17 @@ def test_the_databases_give_each_magnet_its_field_per_ampere():
     rcs = {m.name: m for m in read_rcs_magnets(path, **options)}
     assert rcs["RCS dipole"].maximum == pytest.approx(3444, abs=1)  # 0.649 T at 9 GeV
     assert rcs["RCS sextupole"].per_ampere == pytest.approx(6 * MU0 * 4 / 0.02**3)
-    assert rcs["RCS corrector"].per_ampere == pytest.approx(0.013 / 25.205)
+    # The corrector's latest design is a picture under its heading: the recipe gives its numbers.
+    corrector = rcs["RCS corrector"]
+    assert (corrector.per_ampere, corrector.maximum) == (pytest.approx(0.013 / 15), 15.0)
+    assert corrector.record == "Magnets/Corrector parameters updated in Feb 2026"
+    # A block with its numbers in cells is read; a heading the sheet does not have is an error.
+    typed = {**options, "corrector": "13 mTm redesign parameters"}
+    before = {m.name: m for m in read_rcs_magnets(path, **typed)}["RCS corrector"]
+    assert before.per_ampere == pytest.approx(0.013 / 25.205)
+    with pytest.raises(ValueError, match="no row 'Corrector of 2031'"):
+        given = {"heading": "Corrector of 2031", "field": 0.013, "current": 15.0}
+        read_rcs_magnets(path, **{**options, "corrector": given})
 
 
 def test_the_designers_currents_are_ours_where_the_designs_are_the_same():
@@ -109,17 +120,38 @@ def test_the_machine_folder_takes_them_in_its_power_file_only(tmp_path):
     before = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
     path, plan = apply_magnets(folder)
     after = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
-    assert [p for p in after if after[p] != before.get(p)] == [path]
+    # The power file, and the databases named as its sources where they were not yet.
+    assert {p for p in after if after[p] != before.get(p)} <= {path, folder / "sources.yaml"}
+    assert path == power and after[path] != before[path]
     machine = load_machine(folder)
     supplies = {s.key: s for s in machine.description.supplies}
     [dipoles] = supplies["rcs.b0"].circuits
     assert dipoles.limits == (0.0, 3450.0) and dipoles.magnets[0].transfer.source.value == "design"
-    assert supplies["rcs/cor_1"].circuits[0].limits == (-25.3, 25.3)
+    # One corrector type for the RCS, the LTR and the RTE; the LTR's short one is another, with no coil given.
+    assert supplies["ltr/ltr_cor13"].circuits[0].magnets[0].transfer.source.value == "placeholder"
+    for key in ("rcs/cor_1", "ltr/ltr_cor01", "rte/cor01"):
+        for circuit in supplies[key].circuits:
+            assert circuit.limits == (-15.0, 15.0)
+            assert (
+                circuit.magnets[0].transfer.origin == "rcs#Magnets/Corrector parameters updated in Feb 2026"
+            )
+    # Each says which row of which workbook it is from (ADR 0024); an assumed limit says nothing.
+    assert dipoles.magnets[0].transfer.origin == dipoles.limits_from == "rcs#9GeV Lat"
+    [quadrupole], [bend] = supplies["ltr/ltr_qua01"].circuits, supplies["ltr/ltr_dip02"].circuits
+    assert quadrupole.magnets[0].transfer.origin == "lines#magnets_feb2026/MIT Bates max quad"
+    assert quadrupole.limits_from == "lines#magnets_feb2026/MIT Bates max quad (2)"  # the LTR's row
+    assert bend.magnets[0].transfer.origin == "lines#magnets_feb2026/LTR_DIP03" and bend.limits_from is None
+    assert set(machine.sources.sources) >= {"lines", "rcs", "preinjector"}
+    workbook = database("rcs")[0].read_bytes()
+    assert machine.sources.sources["rcs"].sha256 == hashlib.sha256(workbook).hexdigest()
+    again = {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()}
+    apply_magnets(folder)
+    assert {p: p.read_bytes() for p in folder.rglob("*") if p.is_file()} == again
     # rr18's first triplet quadrupole, as the July 2025 magnet table's (5 cm bore), needs more than its
     # 150 A supply: the check says so.
     beyond = [p for p in check_machine(folder) if "beyond its supply's limits" in p]
     assert len(beyond) == 1 and "pre-q1166 needs 151.2 A" in beyond[0] and "[0, 150]" in beyond[0]
-    assert len(plan.assignments) == 634
+    assert len(plan.assignments) == 684
 
 
 def test_what_people_measured_or_set_is_kept(tmp_path, capsys):
@@ -129,6 +161,7 @@ def test_what_people_measured_or_set_is_kept(tmp_path, capsys):
     from eicvibe.store.cli import main
 
     folder = copy(tmp_path)
+    apply_magnets(folder)  # so that what changes below is what people wrote
     power = folder / "devices" / "power.yaml"
     text = power.read_text()
 
@@ -146,8 +179,11 @@ def test_what_people_measured_or_set_is_kept(tmp_path, capsys):
     [bates] = [line for line in text.splitlines() if line.strip().startswith("mit-bates-quadrupole:")]
     edit(bates, "  mit-bates-quadrupole: {kind: polynomial, coefficients: [0.001, 0.15], "
          "field_unit: T/m, source: measured}")  # fmt: skip
-    corrector = "h: {sets: Kn0L, transfer: rcs-corrector, limits: [-25.3, 25.3], magnets: [rcs/cor_1]}"
-    edit(corrector, corrector.replace("25.3", "20.0"))  # its supply's rating
+    corrector = (
+        "h: {sets: Kn0L, transfer: rcs-corrector, limits: [-15.0, 15.0], "
+        "limits_from: rcs#Magnets/Corrector parameters updated in Feb 2026, magnets: [rcs/cor_1]}"
+    )
+    edit(corrector, corrector.replace("15.0", "12.0"))  # its supply's rating
     power.write_text(text)
     (folder / "devices" / "transfer").mkdir(exist_ok=True)
     (folder / "devices" / "transfer" / "dip02.csv").write_text("current [A],field [T]\n0,0.001\n300,0.5\n")
@@ -163,12 +199,12 @@ def test_what_people_measured_or_set_is_kept(tmp_path, capsys):
     assert "dip02-measured is measured: 1 circuits keep it and their limits (ltr/ltr_dip02)" in said
     assert "mit-bates-quadrupole is measured: 42 circuits keep it and their limits (ltr/ltr_qua01, " in said
     assert "1 circuits keep the limits people set" in said
-    assert "  rcs/cor_1 h: [-20, 20] A; the databases give [-25.3, 25.3]" in said
+    assert "  rcs/cor_1 h: [-12, 12] A; the databases give [-15, 15]" in said
     assert supplies() == before
     assert power.read_text().split() == text.split()  # comments and all, but how they are aligned
     main(["import", str(folder), "--magnets", "--limits"])
     after = supplies()
-    assert after["rcs/cor_1"].limits == (-25.3, 25.3)
+    assert after["rcs/cor_1"].limits == (-15.0, 15.0)
     assert {k for k in after if after[k] != before[k]} == {"rcs/cor_1"}  # the measured ones still kept
 
 

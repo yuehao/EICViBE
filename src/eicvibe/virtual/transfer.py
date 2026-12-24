@@ -20,7 +20,7 @@ other turns nothing does. :class:`Injector` makes the bunches sent down the line
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import numpy as np
 from pydantic import Field
@@ -33,6 +33,9 @@ from eicvibe.engines.contracts import Options, TwissInit
 from .matching import twiss_bunch
 
 if TYPE_CHECKING:
+    from eicvibe.domain.machine import RingPulses
+    from eicvibe.store.beams import DeliveredBeam
+
     from .ring import Beam
 
 TRACKING = "tracking"
@@ -73,6 +76,41 @@ class Injector:
             return particles + np.insert(offset, 4, 0.0)
         centre = np.array([t.x, t.px, t.y, t.py, t.zeta, t.delta]) + np.insert(offset, 4, 0.0)
         return twiss_bunch(self._bunches, self.beam, t, centre)
+
+
+def delivered_at(lattice: Lattice, route: Route, beams: Mapping[str, DeliveredBeam]) -> DeliveredBeam | None:
+    """The beam an injector delivers where a route starts, of ``beams`` by branch name (a machine
+    folder's, ADR 0012): the one at the start of the route's first branch. None without one, or where
+    the route starts further on."""
+    first = route.segments[0]
+    layout = lattice.layout(first.branch)
+    return beams.get(layout.branch.name) if layout.placements[0].id == first.start else None
+
+
+def ring_transfer(
+    lattice: Lattice,
+    ring: str,
+    pulses: RingPulses | None,
+    routes: Mapping[str, Route],
+    beams: Mapping[str, DeliveredBeam],
+) -> dict[str, Any]:
+    """What a :class:`~.ring.RingRun` takes for a ring's pulsed kickers: its ``pulses``, the ``route``
+    they name (of ``routes``, by name) and the beam ``delivered`` where that starts. Nothing without
+    pulses. A ValueError where the pulses' route is missing."""
+    if pulses is None:
+        return {}
+    if pulses.route not in routes:
+        name = lattice.branch(ring).name
+        raise ValueError(f"{name}'s pulses need the route {pulses.route}, which the machine does not have")
+    route = routes[pulses.route]
+    return {"pulses": pulses, "route": route, "delivered": delivered_at(lattice, route, beams)}
+
+
+def tracked_branches(lattice: Lattice, ring: str, route: Route | None) -> list[str]:
+    """The branches a ring's run tracks, by id: the ring, and with a ``route`` for its pulses the lines
+    its beam comes down and goes on in (ADR 0019)."""
+    ring = lattice.layout(ring).id
+    return [ring, *RingTransfer.of(lattice, route, ring).lines] if route is not None else [ring]
 
 
 def inside(aperture: ApertureP, particles: np.ndarray) -> np.ndarray:

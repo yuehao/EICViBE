@@ -257,6 +257,18 @@
       "title": "Reason",
       "type": "string"
      },
+     "refusal": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Why this caller may not ask (a cloud model's owner pays for each question)",
+      "title": "Refusal"
+     },
      "where": {
       "anyOf": [
        {
@@ -382,6 +394,18 @@
       ],
       "description": "The virtual accelerator's machine chosen",
       "title": "Machine"
+     },
+     "mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Its operating mode, as the optics are asked for",
+      "title": "Mode"
      },
      "occurrence": {
       "anyOf": [
@@ -833,6 +857,18 @@
      "length": {
       "title": "Length",
       "type": "number"
+     },
+     "mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "The operating mode its optics are in unless another is asked for: the one of every route through it, where they have the same; none: the lattice's own settings",
+      "title": "Mode"
      },
      "name": {
       "title": "Name",
@@ -2307,6 +2343,7 @@
         "type": "null"
        }
       ],
+      "description": "The operating mode it runs in; none: the lattice's own settings",
       "title": "Mode"
      },
      "name": {
@@ -2600,6 +2637,7 @@
         "type": "null"
        }
       ],
+      "description": "An operating mode, or design (the lattice's own settings); by default the one its route is run with (own_modes)",
       "title": "Mode"
      },
      "name": {
@@ -2764,6 +2802,15 @@
       "description": "Lattice (design) name",
       "title": "Name",
       "type": "string"
+     },
+     "records": {
+      "default": [],
+      "description": "Its engineering records, kept elsewhere (ADR 0024)",
+      "items": {
+       "$ref": "#/components/schemas/Record"
+      },
+      "title": "Records",
+      "type": "array"
      },
      "s_enter": {
       "title": "S Enter",
@@ -3564,6 +3611,17 @@
       "description": "The supply's limits, in its engineering unit",
       "title": "Limits"
      },
+     "limits_recorded": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/Record"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Where the limits are recorded; null where they are assumed"
+     },
      "magnets": {
       "title": "Magnets",
       "type": "integer"
@@ -4316,6 +4374,98 @@
     "title": "Reason",
     "type": "object"
    },
+   "Record": {
+    "description": "Where a number or a component's data are recorded, outside the machine folder (ADR 0024).",
+    "properties": {
+     "document": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Its number in a document system",
+      "title": "Document"
+     },
+     "owner": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Owner"
+     },
+     "read": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "The day the folder's numbers were last taken from it",
+      "title": "Read"
+     },
+     "record": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Where in it: a sheet and row, a page, a part number",
+      "title": "Record"
+     },
+     "revision": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "title": "Revision"
+     },
+     "source": {
+      "description": "The machine folder's name for the source",
+      "title": "Source",
+      "type": "string"
+     },
+     "title": {
+      "title": "Title",
+      "type": "string"
+     },
+     "url": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "The record's web address, or the source's",
+      "title": "Url"
+     }
+    },
+    "required": [
+     "source",
+     "title",
+     "record",
+     "url"
+    ],
+    "title": "Record",
+    "type": "object"
+   },
    "Reference": {
     "properties": {
      "E_tot": {
@@ -4468,6 +4618,18 @@
      "length": {
       "title": "Length",
       "type": "number"
+     },
+     "mode": {
+      "anyOf": [
+       {
+        "type": "string"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "The operating mode it is run with, so its optics are in it unless another is asked for; none: the lattice's own settings",
+      "title": "Mode"
      },
      "name": {
       "title": "Name",
@@ -5178,6 +5340,11 @@
       "title": "Created",
       "type": "string"
      },
+     "id": {
+      "description": "Names it to revoke it; not the token",
+      "title": "Id",
+      "type": "string"
+     },
      "kind": {
       "default": "api",
       "title": "Kind",
@@ -5189,6 +5356,7 @@
      }
     },
     "required": [
+     "id",
      "label",
      "created"
     ],
@@ -5259,6 +5427,17 @@
       "description": "polynomial, table or service",
       "title": "Kind",
       "type": "string"
+     },
+     "recorded": {
+      "anyOf": [
+       {
+        "$ref": "#/components/schemas/Record"
+       },
+       {
+        "type": "null"
+       }
+      ],
+      "description": "Where it is recorded; null where the folder does not say"
      },
      "source": {
       "description": "placeholder, design (the magnet's coil and aperture, ADR 0014) or measured",
@@ -5504,6 +5683,14 @@
       "title": "Modes",
       "type": "array"
      },
+     "own_modes": {
+      "additionalProperties": {
+       "type": "string"
+      },
+      "description": "The mode a ring (ring:<name>) or a route (route:<name>) is run with unless another is chosen; one that is not here has the lattice's own settings",
+      "title": "Own Modes",
+      "type": "object"
+     },
      "rings": {
       "items": {
        "type": "string"
@@ -5532,6 +5719,7 @@
      "rings",
      "routes",
      "modes",
+     "own_modes",
      "engines",
      "fidelities",
      "sandbox_quota"
@@ -5728,7 +5916,7 @@
  "paths": {
   "/api/v1/ai": {
    "get": {
-    "description": "The AI features (ADR 0009): whether they are on, which model answers, and whether it does.",
+    "description": "The AI features (ADR 0009): whether they are on, which model answers, whether it does, and\nwhether the caller may ask it.",
     "operationId": "ai_status_api_v1_ai_get",
     "responses": {
      "200": {
@@ -5779,7 +5967,7 @@
   },
   "/api/v1/ai/explain-check": {
    "post": {
-    "description": "A few sentences on a run's check, from its numbers, written by the local model as it goes.",
+    "description": "A few sentences on a run's check, from its numbers, written by the model as it goes.",
     "operationId": "explain_check_api_v1_ai_explain_check_post",
     "requestBody": {
      "content": {
@@ -6011,7 +6199,7 @@
       }
      },
      {
-      "description": "An operating mode of the machine (see the summary's modes); none: the lattice's",
+      "description": "An operating mode of the machine (see the summary's modes), or design: the lattice's own settings. By default the branch's or route's own mode (see the summary)",
       "in": "query",
       "name": "mode",
       "required": false,
@@ -6024,7 +6212,7 @@
          "type": "null"
         }
        ],
-       "description": "An operating mode of the machine (see the summary's modes); none: the lattice's",
+       "description": "An operating mode of the machine (see the summary's modes), or design: the lattice's own settings. By default the branch's or route's own mode (see the summary)",
        "title": "Mode"
       }
      }
@@ -8055,6 +8243,42 @@
      }
     },
     "summary": "New Token",
+    "tags": [
+     "virtual accelerator"
+    ]
+   }
+  },
+  "/api/v1/va/me/tokens/{ident}": {
+   "delete": {
+    "description": "Revoke one of the caller's API or agent tokens: whatever uses it is refused from now on.",
+    "operationId": "revoke_token_api_v1_va_me_tokens__ident__delete",
+    "parameters": [
+     {
+      "in": "path",
+      "name": "ident",
+      "required": true,
+      "schema": {
+       "title": "Ident",
+       "type": "string"
+      }
+     }
+    ],
+    "responses": {
+     "204": {
+      "description": "Successful Response"
+     },
+     "422": {
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/HTTPValidationError"
+        }
+       }
+      },
+      "description": "Validation Error"
+     }
+    },
+    "summary": "Revoke Token",
     "tags": [
      "virtual accelerator"
     ]

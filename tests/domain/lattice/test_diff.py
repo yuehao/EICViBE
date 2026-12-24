@@ -94,6 +94,32 @@ def test_a_reimport_keeps_the_identity_of_what_it_only_renamed(fodo):
     ]
 
 
+def test_a_renumbered_line_keeps_each_magnets_identity_and_not_its_old_names():
+    """A magnet added in the middle takes a name, and those after it the next ones: each keeps its id and
+    its definition's, and the new one is new, though its name was another's."""
+
+    def line(names):
+        b = LatticeBuilder("line", ids=SequentialIds())
+        for name in names:
+            b.define(name, "Kicker", length=0.2)
+        b.add_branch("line", "linac", names)
+        return b.build()
+
+    old, new = line(["C1", "C2", "C3"]), line(["C1", "C2", "C3", "C4"])
+    was = {"C3_1": "C2_1", "C4_1": "C3_1"}  # C2 is the one added
+    adopted = adopt_ids(new, old, {("line", name): before for name, before in was.items()})
+
+    def ids(lattice):
+        return {p.name: p.id for p in lattice.layout("line").placements}
+
+    kept, now = ids(old), ids(adopted)
+    assert (now["C1_1"], now["C3_1"], now["C4_1"]) == (kept["C1_1"], kept["C2_1"], kept["C3_1"])
+    assert now["C2_1"] not in kept.values()
+    assert len({e.id for e in adopted.elements}) == 4 and len(set(now.values())) == 4
+    # By name alone, each would have been its neighbour.
+    assert ids(adopt_ids(new, old))["C2_1"] == kept["C2_1"]
+
+
 def test_a_new_entity_never_takes_an_id_the_old_revision_used(fodo):
     """Fresh ids follow the order an import makes things in, so an element made first shifts every
     later id onto one the old revision gave something else: the new element gets another id rather

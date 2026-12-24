@@ -20,7 +20,7 @@ from eicvibe.api.demo import demo_lattice, write_demo  # noqa: E402
 from eicvibe.api.runs import RunCatalog  # noqa: E402
 from eicvibe.engines.contracts import Fidelity  # noqa: E402
 from eicvibe.virtual import Beam, RingRun  # noqa: E402
-from tests.ai.fake_ollama import FakeOllama  # noqa: E402
+from tests.ai.fake_ollama import KEY, FakeOllama  # noqa: E402
 
 
 @pytest.fixture(scope="module")
@@ -61,7 +61,21 @@ def test_the_status_says_which_model(setup):
         "model": "fake:1b",
         "where": "on this server",
         "reason": f"fake:1b at {fake.url}",
+        "refusal": None,
     }
+
+
+def test_a_cloud_model_answers_only_the_servers_own_computer_where_there_are_no_accounts(setup, tmp_path):
+    """Its key's owner pays for each question, and the machine's data go out with it."""
+    _, fake = setup
+    cloud = AiConfig(provider="anthropic", model="fake:1b", url=fake.url, keys={"anthropic": KEY})
+    app = create_app(Catalog([write_demo(tmp_path)]), static_dir=None, ai=cloud)
+    for client, status in (("127.0.0.1", 200), ("::1", 200), ("192.168.1.7", 403)):
+        with TestClient(app, client=(client, 5000)) as http:
+            digest = http.get("/api/v1/lattices").json()[0]["digest"]
+            asked = http.post("/api/v1/ai/ask", json={"question": "?", "digest": digest, "branch": "ring"})
+            assert asked.status_code == status, client
+            assert (http.get("/api/v1/ai").json()["refusal"] is None) == (status == 200)
 
 
 def test_explaining_a_check_hands_the_model_eicvibes_numbers(setup):

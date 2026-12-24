@@ -77,7 +77,7 @@ from eicvibe.diagnostics import (
     write_sdds,
     write_sdds_page,
 )
-from eicvibe.domain.lattice import Lattice
+from eicvibe.domain.lattice import Lattice, Route, mode_of, own_mode
 from eicvibe.engines import (
     Effect,
     EngineUnavailable,
@@ -98,7 +98,8 @@ from eicvibe.engines import (
     route_optics,
     select,
 )
-from eicvibe.store import Machine, check_machine, load_machine, read_settings
+from eicvibe.store import Machine, check_machine, load_machine
+from eicvibe.store import mode_values as read_mode
 from eicvibe.va.client import Client, Refused, VaError
 from eicvibe.virtual import (
     Beam,
@@ -110,6 +111,8 @@ from eicvibe.virtual import (
     RouteRun,
     default_engine,
     ring_bpms,
+    ring_transfer,
+    tracked_branches,
 )
 
 from . import workers
@@ -128,8 +131,7 @@ def machine(folder: str | Path) -> Machine:
 
 def mode_values(machine: Machine, mode: str) -> dict[tuple[str, str], float]:
     """An operating mode's settings (settings/<mode>.yaml): (occurrence id, parameter) to value."""
-    settings = read_settings(machine.folder, mode, machine.lattice)
-    return {(s.occurrence, s.parameter): s.value for s in settings}
+    return read_mode(machine.folder, mode, machine.lattice)
 
 
 def optics(
@@ -145,17 +147,20 @@ def optics(
     """A branch's optics, or a route's (``route:<name>``), as the viewer computes them.
 
     A ring has its periodic solution; a line its own initial conditions, or else the optics where
-    a fork leads into it, computed with the machine. ``mode`` takes an operating mode's settings,
-    ``values`` more on top ((occurrence id, parameter) to value). ``engine`` is ``trackpad`` or
-    ``xsuite``; by default TrackPad where it is installed. With ``inside``, the optics inside
-    magnets too where the engine samples them (TrackPad does). The engine computes in a worker
-    process of its own (:mod:`.workers`), started on first use.
+    a fork leads into it, computed with the machine. ``mode`` takes an operating mode's settings
+    (``design``: the lattice's own; by default the mode its route is run with, as routes.yaml has it, or
+    every route through the branch), ``values`` more on top ((occurrence id, parameter) to value).
+    ``engine`` is ``trackpad`` or ``xsuite``; by default TrackPad where it is installed. With ``inside``,
+    the optics inside magnets too where the engine samples them (TrackPad does). The engine computes in
+    a worker process of its own (:mod:`.workers`), started on first use.
     """
     lattice, found = _lattice(machine)
     name = engine or default_engine()
     routes = {route.name: route for route in (found.routes if found is not None else ())}
+    view = routes.get(branch.removeprefix("route:")) if branch.startswith("route:") else branch
+    start = _values(found, mode, values, view)
     computed = workers.optics(
-        lattice, branch, name, options or Options(), _values(found, mode, values), routes, inside=inside
+        lattice, branch, name, options or Options(), start, routes, inside=inside
     ).result()
     key = branch if branch.startswith("route:") else lattice.layout(branch).id
     if key not in computed.results:
@@ -182,7 +187,8 @@ def session(
     """
     lattice, found = _lattice(machine)
     name = engine or default_engine()
-    opened = workers.session(lattice, branch, name, options or Options(), _values(found, mode, values))
+    start = _values(found, mode, values, branch, [branch])
+    opened = workers.session(lattice, branch, name, options or Options(), start)
     try:
         yield opened
     finally:
@@ -197,25 +203,33 @@ def start_ring(
     mode: str | None = None,
     values: Values | None = None,
     ramp: bool = True,
+    pulses: bool = True,
     **options: Any,
 ) -> RingRun:
     """A virtual ring tracking in the background (ADR 0007), its BPMs recorded into ``directory``.
 
-    Its BPMs are the machine's (their EIC names), it starts at an operating mode's settings and
-    ``values``, and with ``ramp`` it takes the ring's ramp profile (ramps/), which ``run.ramp()``
-    runs (ADR 0013). ``options`` are :class:`RingRun`'s: ``engine``, ``beam``, ``turns``, ``errors``,
-    ``host`` and the rest. ``run.stop()`` ends it; its folder stays, for :class:`BpmHistory`.
+    Its BPMs are the machine's (their EIC names), it starts at an operating mode's settings (by default
+    the one its beam's route is run with, as :func:`optics`) and ``values``, and with ``ramp`` it takes
+    the ring's ramp profile (ramps/), which ``run.ramp()`` runs (ADR 0013). With ``pulses``, a ring whose
+    kickers the machine pulses (pulses/, ADR 0019) takes its bunches down the lines before it, from the
+    beam delivered there, and ``run.extract()`` sends them on; without, it starts with a bunch matched to
+    it. ``options`` are :class:`RingRun`'s: ``engine``, ``beam``, ``turns``, ``errors``, ``host`` and the
+    rest.
+    ``run.stop()`` ends it; its folder stays, for :class:`BpmHistory`.
     """
     lattice, found = _lattice(machine)
     profile = None
     if ramp and found is not None:
         name = lattice.branch(branch).name
         profile = next((r for r in found.ramps.values() if r.branch == name), None)
-    chosen = {
-        "registry": found.registry if found is not None else None,
-        "values": _values(found, mode, values),
-        "ramp": profile,
-    }
+    chosen = {"registry": found.registry if found is not None else None, "ramp": profile}
+    if pulses and found is not None:
+        name = lattice.branch(branch).name
+        mine = next((p for p in found.pulses.values() if p.branch == name), None)
+        chosen |= ring_transfer(lattice, branch, mine, {r.name: r for r in found.routes}, found.beams)
+    route = chosen.get("route")
+    tracked = tracked_branches(lattice, branch, route)
+    chosen["values"] = _values(found, mode, values, route or branch, tracked)
     return RingRun(lattice, branch, directory, **(chosen | options)).start()
 
 
@@ -364,10 +378,21 @@ def _lattice(source: Machine | Lattice | str | Path) -> tuple[Lattice, Machine |
     return found.lattice, found
 
 
-def _values(found: Machine | None, mode: str | None, values: Values | None) -> dict[tuple[str, str], float]:
-    if mode is not None and found is None:
-        raise ValueError(f"mode {mode}: a machine folder holds the modes, not a lattice")
-    return (mode_values(found, mode) if mode else {}) | dict(values or {})
+def _values(
+    found: Machine | None,
+    mode: str | None,
+    values: Values | None,
+    view: Route | str | None,
+    branches: Iterable[str] | None = None,
+) -> dict[tuple[str, str], float]:
+    """The settings of ``mode``, or by default of the one a route or branch is run with (those of
+    ``branches``, where a run takes no others), and ``values``."""
+    if found is None:
+        if mode_of(mode, None) is not None:
+            raise ValueError(f"mode {mode}: a machine folder holds the modes, not a lattice")
+        return dict(values or {})
+    own = own_mode(found.lattice, found.routes, [view]) if isinstance(view, str) else view and view.mode
+    return read_mode(found.folder, mode_of(mode, own), found.lattice, branches) | dict(values or {})
 
 
 register()

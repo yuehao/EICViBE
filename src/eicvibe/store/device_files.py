@@ -53,6 +53,7 @@ NAMING_FILE = "naming.yaml"
 POWER_FILE = "devices/power.yaml"
 DIAGNOSTICS_FILE = "devices/diagnostics.yaml"
 RF_FILE = "devices/rf.yaml"
+SOURCES_FILE = "sources.yaml"
 TRANSFER_DIR = "devices/transfer"
 
 _NAMING_HEADER = """EIC names (EIC-SEG-RSI-009 Rev 02) of elements, devices and channels follow these rules.
@@ -77,7 +78,10 @@ Transfer functions, named under `transfer:` and used by name:
   table: a measured curve, a CSV file of current and field (devices/transfer/)
   service: computed by a transfer-function service (nonlinear, hysteresis), with a
     fallback used where the service is not available.
-field_unit is T, T/m, ... per length, or T m, T, ... with integrated: true."""
+field_unit is T, T/m, ... per length, or T m, T, ... with integrated: true.
+source says how sure it is: placeholder, design or measured. `from`, and `limits_from` of a circuit's
+limits, say where the numbers are recorded: a source of sources.yaml and the record in it, name#record
+(ADR 0024). Limits without it are assumed."""
 
 _DIAGNOSTICS_HEADER = """Beam instruments. A BPM reads x and y (:rdx, :rdy) in mm, unless an entry
 {at: branch/occurrence, unit: ..., scale: ...} says otherwise (scale: channel units per m).
@@ -87,7 +91,8 @@ noise (mm rms at full intensity). bpm_types names kinds of electronics and their
 has its entry's `type` (else `default`'s), or its own `acquisitions`.
 A tune monitor reads the tunes of a ring (branch)."""
 
-_RF_HEADER = """RF stations: the ranges of their voltage (MV) and phase (deg) settings."""
+_RF_HEADER = """RF stations: the ranges of their voltage (MV) and phase (deg) settings. `from` says where they
+are recorded: a source of sources.yaml and the record in it, name#record; without it, they are assumed."""
 
 
 class References:
@@ -222,6 +227,8 @@ def _fill_circuit(entry, circuit: SupplyCircuit, refs: References, name_of) -> A
     if common["polarity"] != 1:
         entry["polarity"] = common["polarity"]
     entry["limits"] = flow(list(circuit.limits))
+    if circuit.limits_from:
+        entry["limits_from"] = circuit.limits_from
     if circuit.unit != "A":
         entry["unit"] = circuit.unit
     items = []
@@ -266,6 +273,8 @@ def _transfer_spec(transfer, name: str, folder: Path, written: list[Path], name_
     if transfer.engineering_unit != "A":
         spec["engineering_unit"] = transfer.engineering_unit
     spec["source"] = transfer.source.value
+    if transfer.origin:
+        spec["from"] = transfer.origin
     return flow(spec)
 
 
@@ -294,7 +303,7 @@ def _acquisition(acquisition) -> Any:
 
 
 def rename_references(folder: Path, renames: Mapping[str, str]) -> list[Path]:
-    """Replace the references ``branch/old`` by ``branch/new`` in the naming and device files.
+    """Replace the references ``branch/old`` by ``branch/new`` in the naming, device and sources files.
 
     For an import that renamed occurrences where they are: everything else in
     the files, comments included, stays as people wrote it. A supply keyed by
@@ -307,7 +316,7 @@ def rename_references(folder: Path, renames: Mapping[str, str]) -> list[Path]:
     names = "|".join(re.escape(old) for old in sorted(renames, key=len, reverse=True))
     references = re.compile(rf"(?<![\w./-])(?:{names})(?![\w.-])")
     changed = []
-    for path in [folder / NAMING_FILE, *sorted((folder / "devices").glob("*.yaml"))]:
+    for path in [folder / NAMING_FILE, folder / SOURCES_FILE, *sorted((folder / "devices").glob("*.yaml"))]:
         if not path.is_file():
             continue
         original = path.read_text(encoding="utf-8")
@@ -325,6 +334,16 @@ class PowerEntry(NamedTuple):
     source: str | None
     """``placeholder``, ``design`` or ``measured``; ``service`` for one a service computes."""
     limits: tuple[float, float]
+    limits_from: str | None = None
+
+
+class CircuitSetting(NamedTuple):
+    """What :func:`set_supplies` gives a circuit."""
+
+    transfer: str
+    limits: tuple[float, float]
+    limits_from: str | None = None
+    """Where the limits are recorded; None: they are assumed."""
 
 
 def power_entries(folder: Path) -> tuple[dict[tuple[str, str | None], PowerEntry], dict[str, str]]:
@@ -347,6 +366,7 @@ def power_entries(folder: Path) -> tuple[dict[tuple[str, str | None], PowerEntry
                 shared if named else None,
                 library.get(shared) if named else source(shared) if shared else None,
                 tuple(float(v) for v in entry["limits"]),
+                entry.get("limits_from"),
             )
     return entries, library
 
@@ -354,13 +374,13 @@ def power_entries(folder: Path) -> tuple[dict[tuple[str, str | None], PowerEntry
 def set_supplies(
     folder: Path,
     transfers: Mapping[str, tuple[PolynomialTransfer, str]],
-    circuits: Mapping[tuple[str, str | None], tuple[str, tuple[float, float]]],
+    circuits: Mapping[tuple[str, str | None], CircuitSetting | tuple],
 ) -> Path:
     """Give supplies' circuits transfer functions and limits, in the power file, in place.
 
     ``transfers`` are named transfer functions with a note each, added under ``transfer:`` (or
     replacing one of the same name); ``circuits`` maps a supply's key and circuit (its plane, or None
-    for a supply of one circuit) to the transfer function's name and the limits it takes. A magnet
+    for a supply of one circuit) to its :class:`CircuitSetting`. A magnet
     entry with a transfer function of its own keeps it. Everything else in the file, comments
     included, stays as people wrote it. Returns the file.
     """
@@ -376,7 +396,8 @@ def set_supplies(
         if note:
             comment(library, name, note)
     supplies = data["supplies"]
-    for (key, plane), (name, limits) in circuits.items():
+    for (key, plane), given in circuits.items():
+        name, limits, limits_from = CircuitSetting(*given)
         if key not in supplies:
             raise FileError(path, f"no supply {key}")
         entry = supplies[key]
@@ -388,6 +409,12 @@ def set_supplies(
             raise FileError(path, f"supply {key}: no transfer function {name!r}")
         entry["transfer"] = name
         entry["limits"] = flow([float(v) for v in limits])
+        if not limits_from:
+            entry.pop("limits_from", None)
+        elif "limits_from" in entry:
+            entry["limits_from"] = limits_from
+        else:
+            entry.insert(list(entry).index("limits") + 1, "limits_from", limits_from)
     return write_yaml(path, data)
 
 
@@ -434,7 +461,14 @@ def add_bpms(folder: Path, bpms: Sequence[str], branches: Sequence[str]) -> Path
 
 def _write_rf(stations, refs: References, path: Path) -> Path:
     cavities = mapping(
-        (refs.ref[s.occurrence], flow({"voltage": list(s.voltage), "phase": list(s.phase)})) for s in stations
+        (
+            refs.ref[s.occurrence],
+            flow(
+                {"voltage": list(s.voltage), "phase": list(s.phase)}
+                | ({"from": s.limits_from} if s.limits_from else {})
+            ),
+        )
+        for s in stations
     )
     return write_yaml(path, mapping([("cavities", cavities)]), _RF_HEADER)
 
@@ -569,7 +603,11 @@ def _circuit(entry, plane, path: Path, where: str, refs: References, transfer) -
             raise FileError(path, f"{here}: {error}") from None
     try:
         return SupplyCircuit(
-            plane=plane, limits=tuple(entry["limits"]), unit=entry.get("unit", "A"), magnets=tuple(magnets)
+            plane=plane,
+            limits=tuple(entry["limits"]),
+            unit=entry.get("unit", "A"),
+            limits_from=entry.get("limits_from"),
+            magnets=tuple(magnets),
         )
     except ValidationError as error:
         raise FileError(path, f"{where}: {error}") from None
@@ -577,6 +615,8 @@ def _circuit(entry, plane, path: Path, where: str, refs: References, transfer) -
 
 def _transfer(spec: dict, where: str, path: Path, folder: Path, resolve):
     kind = spec.get("kind")
+    if "from" in spec:
+        spec["origin"] = spec.pop("from")
     try:
         if kind == "table":
             if "file" not in spec:
@@ -620,6 +660,8 @@ def _read_rf(path: Path, refs: References) -> tuple[RfStation, ...]:
     stations = []
     for ref, entry in _mapping(data.get("cavities") or {}, path, "cavities").items():
         entry = _plain(_mapping(entry, path, f"cavity {ref}"))
+        if "from" in entry:
+            entry["limits_from"] = entry.pop("from")
         try:
             stations.append(RfStation(occurrence=refs.occurrence(ref, path, f"cavity {ref}"), **entry))
         except ValidationError as error:

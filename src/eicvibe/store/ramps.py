@@ -9,7 +9,8 @@
                         the bunch gains energy), energy (eV, the designers' at that time, to check)
 
 The energy program is kept as its designers' parameters (``eicvibe.domain.machine.ramps``), the RF
-program as the table they computed.
+program as the table they computed. ``rf_by: energy`` in the YAML reads that table by its energies, not
+its times: for one computed for another ramp.
 """
 
 from pathlib import Path
@@ -26,8 +27,12 @@ The ramp {name} of ring {branch} (ADR 0013): its energy and RF programs, the inj
 the flattop. Energies are total energies (eV); a turn is the revolution period at the speed of
 light. The energy program is its designers' waveform, by its parameters: a smooth start over
 smooth_turns turns up to the linear rate (eV/s), a linear ramp to linear_end, a smooth end into
-extraction. The RF program (the CSV beside this file) is a table in time from the ramp's start;
+extraction. The RF program (the CSV beside this file) is a table in time from the ramp's start{by};
 cavities share its voltage equally (all of the ring's when none are listed)."""
+
+_BY_ENERGY = (
+    ", read by\nits energies (rf_by: it was computed for another ramp, whose times are not this one's)"
+)
 
 _RF_NOTE = (
     "time (s from the ramp's start), voltage (V, all cavities), phase (synchronous, rad, from the zero "
@@ -47,6 +52,7 @@ def write_ramp(folder: Path, profile: RampProfile) -> list[Path]:
         ("branch", profile.branch),
         ("energy", flow(mapping(energy.items()))),
         ("rf", csv.name),
+        *([("rf_by", rf.by)] if rf.by != "time" else []),
         ("porch", profile.porch),
         ("flattop", profile.flattop),
         ("cycle", profile.cycle),
@@ -55,7 +61,8 @@ def write_ramp(folder: Path, profile: RampProfile) -> list[Path]:
         items.append(("cavities", flow(list(profile.cavities))))
     if profile.source:
         items.append(("source", mapping(profile.source.items())))
-    header = _HEADER.format(name=profile.name, branch=profile.branch)
+    by = _BY_ENERGY if rf.by == "energy" else ""
+    header = _HEADER.format(name=profile.name, branch=profile.branch, by=by)
     return [write_yaml(directory / f"{profile.name}.yaml", mapping(items), header), csv]
 
 
@@ -79,6 +86,7 @@ def read_ramps(folder: Path) -> dict[str, RampProfile]:
                     "branch": data.get("branch"),
                     "energy": dict(data.get("energy") or {}),
                     "rf": {
+                        "by": data.get("rf_by", "time"),
                         "time": columns["time"],
                         "voltage": columns["voltage"],
                         "phase": columns["phase"],

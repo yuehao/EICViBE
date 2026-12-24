@@ -103,7 +103,7 @@ export const api = {
         (options.detuning ? "&detuning=true" : ""),
       signal,
     ),
-  /** A branch's optics, with the lattice's settings or an operating mode's. */
+  /** A branch's optics, with an operating mode's settings, or design: the lattice's; by default its own mode's. */
   optics: (digest: string, branch: string, engine: string, fidelity: string, mode = "") =>
     once<BranchOptics>(
       `/lattices/${enc(digest)}/branches/${enc(branch)}/optics?engine=${enc(engine)}&fidelity=${enc(fidelity)}` +

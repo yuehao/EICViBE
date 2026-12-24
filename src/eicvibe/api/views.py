@@ -16,6 +16,7 @@ from eicvibe.domain.lattice import (
     PlacedElement,
     Route,
     has_fields,
+    own_mode,
     parameter_info,
     route_problems,
 )
@@ -28,7 +29,9 @@ from eicvibe.domain.machine.power import (
     magnet_current,
 )
 from eicvibe.domain.machine.registry import CircuitBinding, ObservableBinding, ParameterBinding
+from eicvibe.domain.machine.sources import split_ref
 from eicvibe.geometry import FloorGeometry, Frame, element_path, floor_geometry
+from eicvibe.store.sources import Sources
 
 from . import schemas
 
@@ -152,7 +155,7 @@ def _row_values(placed: PlacedElement) -> dict[str, float | None]:
     return values
 
 
-def _transfer(transfer: TransferFunction) -> schemas.Transfer:
+def _transfer(transfer: TransferFunction, recorded: schemas.Record | None) -> schemas.Transfer:
     return schemas.Transfer(
         kind=transfer.kind,
         summary=_transfer_summary(transfer),
@@ -160,6 +163,7 @@ def _transfer(transfer: TransferFunction) -> schemas.Transfer:
         field_unit=transfer.field_unit,
         integrated=transfer.integrated,
         source=transfer.source.value,
+        recorded=recorded,
     )
 
 
@@ -197,8 +201,10 @@ class RevisionViews:
         source: str = "",
         routes: tuple[Route, ...] = (),
         modes: tuple[str, ...] = (),
+        sources: Sources | None = None,
     ) -> None:
         self.modes = modes
+        self.sources = sources or Sources()
         self.lattice = lattice
         self.registry = registry
         self.routes = {route.name: route for route in routes}
@@ -270,6 +276,7 @@ class RevisionViews:
                     and schemas.Reference(
                         species=reference.species_ref, pc=reference.pc_ref, E_tot=reference.E_tot_ref
                     ),
+                    mode=self.own_mode(layout.id),
                 )
             )
         forks = [
@@ -340,7 +347,15 @@ class RevisionViews:
             segments=segments,
             length=s,
             problems=route_problems(lattice, route),
+            mode=route.mode,
         )
+
+    def own_mode(self, view: str) -> str | None:
+        """The operating mode a branch's (id or name) or a route's (``route:<name>``) optics are in unless
+        another is asked for."""
+        if view.startswith("route:"):
+            return self.routes[view.removeprefix("route:")].mode
+        return own_mode(self.lattice, self.routes.values(), [view])
 
     def _component(self, component) -> schemas.SharedComponent:
         return schemas.SharedComponent(
@@ -452,6 +467,27 @@ class RevisionViews:
             entrance=pose(frames.entrance),
             exit=pose(frames.exit),
             devices=[self._device(d, placed) for d in self._devices_at.get(placed.id, ())],
+            records=[self._record(ref) for ref in self.sources.links.get(placed.id, ())],
+        )
+
+    def _record(self, ref: str | None) -> schemas.Record | None:
+        """What a reference to an external source says to people; a source the folder does not name (the
+        machine check says so) goes by its name."""
+        if ref is None:
+            return None
+        name, record = split_ref(ref)
+        source = self.sources.sources.get(name)
+        if source is None:
+            return schemas.Record(source=name, title=name, record=record, url=None)
+        return schemas.Record(
+            source=name,
+            title=source.title,
+            record=record,
+            url=source.address(record),
+            document=source.document,
+            owner=source.owner,
+            revision=source.revision,
+            read=source.read.isoformat() if source.read else None,
         )
 
     def _device(self, device, placed: PlacedElement) -> schemas.Device:
@@ -499,8 +535,9 @@ class RevisionViews:
             occurrences=[o for m in circuit.magnets for o in m.occurrences],
             parameter=magnet.parameter if magnet else None,
             polarity=magnet.polarity if magnet else None,
-            transfer=_transfer(magnet.transfer) if magnet else None,
+            transfer=_transfer(magnet.transfer, self._record(magnet.transfer.origin)) if magnet else None,
             design_current=design,
             limits=list(limits) if limits is not None else None,
+            limits_recorded=self._record(setting.limits_from) if setting is not None else None,
             beyond=beyond,
         )

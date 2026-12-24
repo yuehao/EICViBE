@@ -16,7 +16,7 @@ from traitlets import Bool, Dict, Float, Int, List, Unicode, validate
 
 from eicvibe.api.views import RevisionViews
 from eicvibe.domain.lattice import Lattice, PlacedElement
-from eicvibe.store import Machine, read_settings
+from eicvibe.store import Machine, mode_names, mode_values
 
 STATIC = Path(__file__).parents[1] / "static"
 MODULE, STYLES = STATIC / "widget.js", STATIC / "widget.css"
@@ -46,21 +46,18 @@ class LatticeWidget(anywidget.AnyWidget):
     def __init__(self, machine: Machine | Lattice, branch: str, **traits: Any) -> None:
         if isinstance(machine, Machine):
             lattice, routes, registry = machine.lattice, machine.routes, machine.registry
-            modes = {
-                path.stem: {
-                    (v.occurrence, v.parameter): v.value
-                    for v in read_settings(machine.folder, path.stem, lattice)
-                }
-                for path in sorted((machine.folder / "settings").glob("*.yaml"))
-            }
+            sources = machine.sources
+            modes = {m: mode_values(machine.folder, m, lattice) for m in mode_names(machine.folder)}
         elif isinstance(machine, Lattice):
-            lattice, routes, registry, modes = machine, (), None, {}
+            lattice, routes, registry, modes, sources = machine, (), None, {}, None
         else:
             raise TypeError(f"a machine or a lattice, not {type(machine).__name__}")
         self._lattice = lattice
         self._routes = {route.name: route for route in routes}
         self._modes = modes
-        self._views = RevisionViews(lattice, registry, source=lattice.name, routes=routes, modes=tuple(modes))
+        self._views = RevisionViews(
+            lattice, registry, source=lattice.name, routes=routes, modes=tuple(modes), sources=sources
+        )
         summary = json.loads(self._views.summary().model_dump_json())
         super().__init__(summary=summary, branch=self._branch_id(branch), **traits)
         self.on_msg(self._answer)

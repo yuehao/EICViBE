@@ -38,6 +38,7 @@ from .registry import (
     ParameterBinding,
     Slot,
 )
+from .sources import SourceRef
 
 
 class SharedName(DomainModel):
@@ -86,6 +87,9 @@ class SupplyCircuit(DomainModel):
     plane: str | None = Field(None, description="Signal token of a supply with several circuits, e.g. h")
     limits: tuple[Real, Real] = Field(description="Range of the setting, in engineering units")
     unit: str = "A"
+    limits_from: SourceRef | None = Field(
+        None, description="Where the limits are recorded (ADR 0024); None: they are assumed"
+    )
     magnets: tuple[CircuitMagnet, ...] = Field(min_length=1)
 
 
@@ -132,6 +136,9 @@ class RfStation(DomainModel):
     occurrence: Id
     voltage: tuple[Real, Real] = Field(description="Range of the voltage setting, MV")
     phase: tuple[Real, Real] = Field((-180.0, 360.0), description="Range of the phase setting, deg")
+    limits_from: SourceRef | None = Field(
+        None, description="Where the ranges are recorded (ADR 0024); None: they are assumed"
+    )
 
 
 class TuneMonitor(DomainModel):
@@ -232,7 +239,7 @@ def assemble_registry(lattice: Lattice, description: MachineDescription) -> Mach
         devices.append(made)
         return made
 
-    def setting(owner: Device, signals: tuple[str, ...], unit: str, limits, binding) -> None:
+    def setting(owner: Device, signals: tuple[str, ...], unit: str, limits, binding, origin) -> None:
         name = ":".join((owner.name, scheme.setpoint, *signals))
         readback = ":".join((owner.name, scheme.readback, *signals))
         channels.extend(
@@ -243,6 +250,7 @@ def assemble_registry(lattice: Lattice, description: MachineDescription) -> Mach
                     role=ChannelRole.SETTING,
                     unit=unit,
                     control_limits=limits,
+                    limits_from=origin,
                     binding=binding,
                 ),
                 Channel(
@@ -280,7 +288,8 @@ def assemble_registry(lattice: Lattice, description: MachineDescription) -> Mach
             )
             circuits.append(made)
             signals = () if circuit.plane is None else (circuit.plane,)
-            setting(owner, signals, circuit.unit, circuit.limits, CircuitBinding(circuit=made.id))
+            binding = CircuitBinding(circuit=made.id)
+            setting(owner, signals, circuit.unit, circuit.limits, binding, circuit.limits_from)
 
     for bpm in description.bpms:
         name = _named(name_of, bpm.occurrence, "a BPM")
@@ -318,6 +327,7 @@ def assemble_registry(lattice: Lattice, description: MachineDescription) -> Mach
             "MV",
             station.voltage,
             ParameterBinding(targets=targets, parameter="RFP.voltage", calibration=volts),
+            station.limits_from,
         )
         setting(
             owner,
@@ -325,6 +335,7 @@ def assemble_registry(lattice: Lattice, description: MachineDescription) -> Mach
             "deg",
             station.phase,
             ParameterBinding(targets=targets, parameter="RFP.phase", calibration=degrees),
+            station.limits_from,
         )
 
     for monitor in description.tune_monitors:

@@ -45,6 +45,8 @@ TrackPad's elements follow the Accelerator Toolbox: `polynom_b[n+1] = Kn_n/n!`, 
 
 ## Validation (2026-10-11): the EIN matched, with the BAR transparent
 
+*No longer the EIN's setting. On 2026-12-22 the user put the designers' strengths back in the LTR, ITL and ETL, with the LTR's two settings, one for each route: ADR 0020, amended that day, has the optics now. What follows is why one setting for both was a compromise, and how it was found.*
+
 The BAR and the RCS each had their periodic optics, but neither route brought the beam into the RCS with them (Bmag 3.1 and 1.4 on the direct route with the design files' strengths, which were matched to an earlier RCS), and the BAR route needed the designers' second setting of the LTR (LTR_P1, LTR_P2). The EIN's design is now one setting for both routes (`match_ein_lattice`, Xsuite, standard fidelity, every quadrupole keeping its polarity, beta below 1.2 times its design peak in each stretch), in three steps:
 
 1. `p2`: the ETL brings the BAR's beam (stored, so on the BAR's periodic optics where it leaves) to P2 with the optics the beam has there past the BAR, all six (beta, alpha in both planes, dispersion and its slope), with the ETL's six quadrupoles and the LTR's four between its last bend and P1 (`ltr_qua07` to `ltr_qua10`), which set the optics at P1 and, across the bypass, at P2 for both routes. Bmag 2.30 to 1; changes of at most 3 %.

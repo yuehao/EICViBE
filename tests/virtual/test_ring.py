@@ -382,7 +382,8 @@ def test_a_kick_a_request_and_a_beam_loss_freeze_the_buffer(demo, tmp_path):
     ring.wait(ring.turn + 1024)
     ring.stop()
     history = BpmHistory.open(tmp_path / "triggers")
-    captures = {c["kind"]: c for c in history.captures()}
+    # The first of each kind: the second kick's has only the 64 turns before the beam is lost.
+    captures = {c["kind"]: c for c in reversed(history.captures())}
     assert set(captures) == {"inject", "kick", "request", "post-mortem"}
     kick = history.capture(captures["kick"]["id"])
     assert kick.turns == 512 and captures["kick"]["trigger"] - kick.first_turn == 64  # 1/8 before it
@@ -392,7 +393,9 @@ def test_a_kick_a_request_and_a_beam_loss_freeze_the_buffer(demo, tmp_path):
         .open(lattice, "ring", Options(fidelity=Fidelity.FAST), stable)
         .optics(OpticsRequest())
     )
-    assert tune(kick, "x") == pytest.approx(fractional(optics.tune_x), abs=3e-3)  # what the kick set ringing
+    # What the kick set ringing, above the synchrotron line (0.012): in a bunch of 16 particles that is
+    # sometimes as strong, where the BPMs have dispersion.
+    assert tune(kick, "x", low=0.05) == pytest.approx(fractional(optics.tune_x), abs=3e-3)
     request = captures["request"]
     assert request["first"] + request["turns"] == request["trigger"]  # the buffer as it was
     pm = captures["post-mortem"]

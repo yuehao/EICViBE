@@ -140,3 +140,9 @@ export function targetIn(
   const index = id === undefined ? undefined : view.index.get(id);
   return index === undefined ? null : { branch: view.id, index };
 }
+
+/** The operating mode a branch or a route (by id) is run with, by the machine's routes; null: the lattice's own settings. */
+export function ownMode(summary: LatticeSummary, view: string | null): string | null {
+  const found = view?.startsWith("route:") ? summary.routes?.find((r) => r.id === view) : summary.branches.find((b) => b.id === view);
+  return found?.mode ?? null;
+}

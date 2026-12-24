@@ -132,8 +132,8 @@ def mapping(items: Iterable[tuple[str, Any]] | Mapping[str, Any] = ()) -> Commen
 
 
 def comment(container: CommentedMap, key: str, text: str) -> None:
-    """A comment at the end of ``key``'s line."""
-    container.yaml_add_eol_comment(text, key)
+    """A comment at the end of ``key``'s line, one space after it whatever its neighbours' are at."""
+    container.yaml_add_eol_comment(text, key, column=0)
 
 
 def read_table(path: Path) -> tuple[list[str], list[tuple[float, ...]]]:

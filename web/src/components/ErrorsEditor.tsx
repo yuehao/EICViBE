@@ -22,6 +22,7 @@ const KINDS: Kind[] = ["Bend", "Quadrupole", "Sextupole", "Octupole", "Kicker", 
 interface MagnetDraft {
   kinds: string[];
   names: string;
+  branches: string;
   x: string;
   y: string;
   roll: string;
@@ -34,6 +35,7 @@ interface MagnetDraft {
 interface SupplyDraft {
   kinds: string[];
   names: string;
+  branches: string;
   rms: string;
   bandwidth: string;
   ripple: string;
@@ -63,12 +65,13 @@ const patterns = (text: string) =>
     .map((s) => s.trim())
     .filter(Boolean);
 
-function draftOf(spec: ErrorSpec): Draft {
+export function draftOf(spec: ErrorSpec): Draft {
   return {
     seed: spec.seed === null || spec.seed === undefined ? "" : String(spec.seed),
     magnets: (spec.magnets ?? []).map((m) => ({
       kinds: [...(m.select?.kinds ?? [])],
       names: (m.select?.names ?? []).join(", "),
+      branches: (m.select?.branches ?? []).join(", "),
       x: shown(m.x_offset, 1e6),
       y: shown(m.y_offset, 1e6),
       roll: shown(m.roll, 1e3),
@@ -80,6 +83,7 @@ function draftOf(spec: ErrorSpec): Draft {
     supplies: (spec.supplies ?? []).map((s) => ({
       kinds: [...(s.select?.kinds ?? [])],
       names: (s.select?.names ?? []).join(", "),
+      branches: (s.select?.branches ?? []).join(", "),
       rms: shown(s.rms, 1e6),
       bandwidth: s.bandwidth ? String(s.bandwidth) : "",
       ripple: (s.ripple ?? []).map((r) => `${r.frequency}:${Number((r.amplitude * 1e6).toPrecision(6))}`).join(", "),
@@ -94,7 +98,7 @@ function draftOf(spec: ErrorSpec): Draft {
   };
 }
 
-function specOf(draft: Draft, base: ErrorSpec): ErrorSpec {
+export function specOf(draft: Draft, base: ErrorSpec): ErrorSpec {
   const seed = draft.seed.trim() === "" ? null : Number(draft.seed);
   if (seed !== null && !Number.isInteger(seed)) throw new Error(`seed: "${draft.seed}" is not a whole number`);
   const magnets: MagnetErrors[] = draft.magnets.map((m, k) => {
@@ -102,7 +106,7 @@ function specOf(draft: Draft, base: ErrorSpec): ErrorSpec {
     const cut = parsed(m.cut || "2.5", 1, `${row}, cut`);
     if (cut <= 0) throw new Error(`${row}: the cut must be above 0 sigma`);
     return {
-      select: { kinds: m.kinds as Kind[], names: patterns(m.names), branches: [] },
+      select: { kinds: m.kinds as Kind[], names: patterns(m.names), branches: patterns(m.branches) },
       x_offset: parsed(m.x, 1e6, `${row}, x offset`),
       y_offset: parsed(m.y, 1e6, `${row}, y offset`),
       roll: parsed(m.roll, 1e3, `${row}, roll`),
@@ -122,7 +126,7 @@ function specOf(draft: Draft, base: ErrorSpec): ErrorSpec {
     });
     const bandwidth = s.bandwidth.trim() === "" ? null : parsed(s.bandwidth, 1, `${row}, bandwidth`) || null;
     return {
-      select: { kinds: s.kinds as Kind[], names: patterns(s.names), branches: [] },
+      select: { kinds: s.kinds as Kind[], names: patterns(s.names), branches: patterns(s.branches) },
       rms: parsed(s.rms, 1e6, `${row}, noise`),
       bandwidth,
       ripple,
@@ -143,10 +147,11 @@ function specOf(draft: Draft, base: ErrorSpec): ErrorSpec {
   };
 }
 
-const NEW_MAGNETS: MagnetDraft = { kinds: ["Quadrupole"], names: "", x: "", y: "", roll: "", pitch: "", yaw: "", field: "", cut: "2.5" };
+const BRANCHES = "Branch names, comma separated; blank chooses magnets in every branch the machine tracks";
+const NEW_MAGNETS: MagnetDraft = { kinds: ["Quadrupole"], names: "", branches: "", x: "", y: "", roll: "", pitch: "", yaw: "", field: "", cut: "2.5" };
 /** EIC tuning studies' tolerances for bends, quadrupoles and sextupoles: 0.2 mm offsets, 0.5 mrad roll. */
 const TYPICAL: MagnetDraft = { ...NEW_MAGNETS, kinds: ["Bend", "Quadrupole", "Sextupole"], x: "200", y: "200", roll: "0.5" };
-const NEW_SUPPLY: SupplyDraft = { kinds: ["Bend"], names: "", rms: "10", bandwidth: "", ripple: "" };
+const NEW_SUPPLY: SupplyDraft = { kinds: ["Bend"], names: "", branches: "", rms: "10", bandwidth: "", ripple: "" };
 
 function Kinds({ value, onChange, label, disabled }: { value: string[]; onChange(kinds: string[]): void; label: string; disabled: boolean }) {
   return (
@@ -166,7 +171,7 @@ function Chosen({ count, unit, row }: { count: number | undefined; unit: "magnet
   if (count === undefined) return <span className="muted">…</span>;
   if (count === 0)
     return (
-      <span className="admin-error" data-testid={`chooses-${unit}-${row}`} title="No magnet of this machine has these kinds and names: nothing would be drawn. Leave Names blank for all.">
+      <span className="admin-error" data-testid={`chooses-${unit}-${row}`} title="No magnet of this machine has these kinds, names and branches: nothing would be drawn. Leave Names and Branches blank for all.">
         none
       </span>
     );
@@ -286,6 +291,7 @@ export function ErrorsEditor({ machine, onError, onSaved }: Props) {
           <tr>
             <th>Magnets</th>
             <th>Names</th>
+            <th>Branches</th>
             <th>x µm</th>
             <th>y µm</th>
             <th>roll mrad</th>
@@ -305,6 +311,9 @@ export function ErrorsEditor({ machine, onError, onSaved }: Props) {
               </td>
               <td>
                 <input aria-label={`Names, row ${k + 1}`} placeholder="blank: all; or qf*, b_*" title="Element names, shell patterns, comma separated; blank chooses every magnet of the kinds ticked" value={m.names} onChange={(e) => magnet(k, { names: e.target.value })} disabled={!stopped} />
+              </td>
+              <td>
+                <input className="error-branches" aria-label={`Branches, row ${k + 1}`} placeholder="all" title={BRANCHES} value={m.branches} onChange={(e) => magnet(k, { branches: e.target.value })} disabled={!stopped} />
               </td>
               <td>{number(m.x, (x) => magnet(k, { x }), `x offset µm, row ${k + 1}`)}</td>
               <td>{number(m.y, (y) => magnet(k, { y }), `y offset µm, row ${k + 1}`)}</td>
@@ -341,6 +350,7 @@ export function ErrorsEditor({ machine, onError, onSaved }: Props) {
           <tr>
             <th>Magnets</th>
             <th>Names</th>
+            <th>Branches</th>
             <th>noise ppm rms</th>
             <th>bandwidth Hz</th>
             <th>ripple Hz:ppm, …</th>
@@ -356,6 +366,9 @@ export function ErrorsEditor({ machine, onError, onSaved }: Props) {
               </td>
               <td>
                 <input aria-label={`Supply names, row ${k + 1}`} placeholder="blank: all" title="Element names, shell patterns, comma separated; blank chooses every magnet of the kinds ticked" value={s.names} onChange={(e) => supply(k, { names: e.target.value })} disabled={!stopped} />
+              </td>
+              <td>
+                <input className="error-branches" aria-label={`Supply branches, row ${k + 1}`} placeholder="all" title={BRANCHES} value={s.branches} onChange={(e) => supply(k, { branches: e.target.value })} disabled={!stopped} />
               </td>
               <td>{number(s.rms, (rms) => supply(k, { rms }), `noise ppm, row ${k + 1}`)}</td>
               <td>{number(s.bandwidth, (bandwidth) => supply(k, { bandwidth }), `bandwidth Hz, row ${k + 1}`, "every turn")}</td>

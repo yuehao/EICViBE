@@ -6,7 +6,14 @@ import numpy as np
 import pytest
 
 from eicvibe.domain.lattice import SPECIES, LatticeBuilder, SequentialIds
-from eicvibe.domain.machine import EnergyRamp, RampProfile, RfProgram, ramp_problems, ramp_timing
+from eicvibe.domain.machine import (
+    EnergyRamp,
+    RampProfile,
+    RfProgram,
+    ramp_problems,
+    ramp_timing,
+    ramp_voltage,
+)
 
 MASS = 510998.95069
 #: The RCS parameter database's 9 GeV ramp ("9GeV Lat"), and its turn: 1506.934 m at the speed of light.
@@ -52,6 +59,32 @@ def test_the_rf_program_interpolates_and_holds_its_ends():
         RfProgram(time=(0.0, 0.0), voltage=(1e6, 1e6), phase=(0.0, 0.0))
     with pytest.raises(ValueError, match="2 phase values for 3 times"):
         RfProgram(time=(0.0, 1.0, 2.0), voltage=(1.0, 1.0, 1.0), phase=(0.0, 0.0))
+
+
+def test_a_program_for_another_ramp_is_read_by_its_energies():
+    """The EIN's 18 GeV RF sheet was computed for a shorter ring: it is ahead of the ramp."""
+    table = {"time": (0.0, 0.04, 0.09), "voltage": (1e6, 5e6, 9e6), "phase": (0.0, 0.2, 0.6)}
+    rf = RfProgram(by="energy", energy=(0.75e9, 4.75e9, 9e9), **table)
+    assert rf.at(0.09, 2.75e9) == pytest.approx((3e6, 0.1))  # the energy's, whatever the time
+    assert (rf.at(0.0, 0.7e9), rf.at(0.0, 9.5e9)) == ((1e6, 0.0), (9e6, 0.6))
+    with pytest.raises(ValueError, match="needs the beam's"):
+        rf.at(0.05)
+    with pytest.raises(ValueError, match="needs them"):
+        RfProgram(by="energy", **table)
+    with pytest.raises(ValueError, match="to increase"):
+        RfProgram(by="energy", energy=(0.75e9, 0.75e9, 9e9), **table)
+
+    lattice, ramp = ring(), profile(rf=rf)
+    assert ramp_problems(ramp, lattice) == []
+    by_time = " ".join(ramp_problems(profile(rf=RfProgram(energy=rf.energy, **table)), lattice))
+    assert "before the energy program reaches extraction" in by_time and "was computed for" in by_time
+    timing = ramp_timing(ramp, lattice)
+    when = RCS.time(4.75e9, PERIOD)
+    assert RCS.energy(when / PERIOD, PERIOD) == pytest.approx(4.75e9, rel=1e-9)
+    assert timing.at_time(when)["voltage"] == pytest.approx(5e6, rel=1e-9)
+    assert ramp_voltage(ramp, lattice) == pytest.approx((9e6, RCS.turns(PERIOD) * PERIOD), rel=1e-6)
+    short = RfProgram(by="energy", energy=(0.75e9, 4e9, 8e9), **table)
+    assert "read by its energies, goes from 0.75 to 8 GeV" in ramp_problems(profile(rf=short), lattice)[0]
 
 
 def ring(pc: float = math.sqrt(0.75e9**2 - MASS**2), cavity: bool = True, species: str = "electron"):

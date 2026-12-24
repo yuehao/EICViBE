@@ -12,6 +12,7 @@ binds to an observable such as the closed orbit at a BPM. The registry is kept o
 hardware changes independently of lattice revisions.
 """
 
+from collections.abc import Mapping
 from enum import StrEnum
 from functools import cached_property
 from typing import Annotated, Literal, Self
@@ -29,6 +30,7 @@ from .power import (
     limit_problems,
     string_problems,
 )
+from .sources import SourceRef
 
 
 class DeviceType(StrEnum):
@@ -183,6 +185,7 @@ class Channel(DomainModel):
     precision: int = Field(4, ge=0, le=17)
     display_limits: tuple[Real, Real] | None = None
     control_limits: tuple[Real, Real] | None = Field(None, description="Writable range of a setting")
+    limits_from: SourceRef | None = Field(None, description="Where that range is recorded (ADR 0024)")
     readback_of: EicName | None = Field(None, description="The setting a readback reads")
     binding: Binding | None = None
 
@@ -297,21 +300,29 @@ class MachineRegistry(DomainModel):
         )
 
     def power_problems(
-        self, lattice: Lattice, services: dict[str, TransferService] | None = None
+        self,
+        lattice: Lattice,
+        services: dict[str, TransferService] | None = None,
+        values: Mapping[tuple[str, str], float] | None = None,
     ) -> list[str]:
         """Strings whose magnets need different currents for their design values, and magnets whose
-        design values need a current beyond their supply's limits."""
+        design values need a current beyond their supply's limits. With ``values`` (an operating mode's,
+        by occurrence id and parameter), the same of the circuits whose magnets it sets."""
         problems = []
         for circuit in self.circuits:
+            if values is not None and not any(
+                (o, m.parameter) in values for m in circuit.magnets for o in m.occurrences
+            ):
+                continue
             setting = self.setting_of(circuit.id)
             if setting is None or setting.control_limits is None:
                 continue
             if circuit.series:
-                found = string_problems(lattice, circuit, (-1e12, 1e12), services)
+                found = string_problems(lattice, circuit, (-1e12, 1e12), services, values=values)
                 if found:
                     problems += found
                     continue
-            problems += limit_problems(lattice, circuit, setting.control_limits, services)
+            problems += limit_problems(lattice, circuit, setting.control_limits, services, values)
         return problems
 
     @cached_property

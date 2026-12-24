@@ -258,6 +258,10 @@ class RouteRun:
     def done(self) -> bool:
         return self._stopped.is_set()
 
+    def join(self, timeout: float | None = None) -> bool:
+        """Wait until the loop has ended, however it does (:attr:`error` holds a failure); whether it has."""
+        return self._stopped.wait(timeout)
+
     @property
     def running(self) -> bool:
         return self._thread is not None and self._thread.is_alive()

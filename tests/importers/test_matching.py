@@ -136,6 +136,22 @@ def test_a_step_may_change_the_lattice_and_keep_the_optics_the_steps_before_gave
     assert found.steps["longer"].stretches["inj"].bmag_before[0] > 1 + 1e-4  # the drift mismatched it
 
 
+def test_a_line_is_matched_to_given_optics():
+    """An interface other lines are matched to: a new line before it must end with those optics."""
+    from pydantic import ValidationError
+
+    lattice = accumulator()
+    into = {"name": "inj", "route": "fill", "branch": "inj"}
+    given = {"beta_x": 6.0, "alpha_x": -0.5}
+    found = match_design(lattice, steps(into | {"target": {"optics": given}}), {"fill": route(lattice)})
+    end = found.steps["into"].stretches["inj"].after
+    assert found.success and (end.beta_x, end.alpha_x) == pytest.approx((6.0, -0.5), rel=1e-7)
+    assert found.left == {}  # no ring's dispersion to compare it with
+    for wrong in ({"optics": {}}, {"optics": {"tune": 0.2}}, {"optics": given, "periodic": ["beta_x"]}):
+        with pytest.raises(ValidationError):
+            steps(into | {"target": wrong})
+
+
 def test_an_unchanged_target_needs_its_step_to_change_the_lattice():
     from pydantic import ValidationError
 

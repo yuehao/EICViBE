@@ -1,6 +1,6 @@
 # ADR 0014: Magnets' field per ampere and supplies' limits from the designers' databases
 
-Status: accepted (2026-10-16). Scope: transfer functions of source `design` (amends ADR 0003), the machine check of design currents against supply limits, `eicvibe.importers.magnet_tables`, `eicvibe.machines.ein_magnets`, `eicvibe.store.device_files.set_supplies`, and the EIN machine folder's `devices/power.yaml`. Amended by ADR 0020 (2026-11-11): the EIN's facts named here moved from `eicvibe.machines` to its machine folder's `import.yaml`.
+Status: accepted (2026-10-16). Scope: transfer functions of source `design` (amends ADR 0003), the machine check of design currents against supply limits, `eicvibe.importers.magnet_tables`, `eicvibe.machines.ein_magnets`, `eicvibe.store.device_files.set_supplies`, and the EIN machine folder's `devices/power.yaml`. Amended by ADR 0020 (2026-11-11): the EIN's facts named here moved from `eicvibe.machines` to its machine folder's `import.yaml`. Amended by ADR 0024 (2026-12-22): each transfer function and limit names the database row it is from (`from`, `limits_from`), in place of the comment of decision 5; limits without one are assumed. Amended 2026-12-22 (one corrector type for the RCS, the LTR and the RTE; its February 2026 design): below.
 
 ## Context
 
@@ -37,5 +37,36 @@ The BAR's database describes the older ring derived from the NSLS VUV ring, not 
 
 ## Validation (2026-10-16)
 
-- Design currents through the new transfer functions against the databases' own, where the magnet and its strength are the same: the LTR's quadrupoles 01 to 06 and dipoles 01, 02, 04, 05 within 3e-4; the RTE's quadrupoles at 10 GeV within 1e-3 (the sheet's Bρ = E/0.3 adds 7e-4), but QDH3, at zero in the lattice and K1 0.0085 in the sheet; the preinjector's 27 quadrupoles within 5.1e-4; the RCS's main dipole at injection 286.98 A against the sheet's 287.03 A. The LTR's quadrupoles 07 to 19 differ as they should: they were rematched for one LTR setting without a BAR mode (ADR 0007's EIN decisions).
+- Design currents through the new transfer functions against the databases' own, where the magnet and its strength are the same: the LTR's quadrupoles 01 to 06 and dipoles 01, 02, 04, 05 within 3e-4; the RTE's quadrupoles at 10 GeV within 1e-3 (the sheet's Bρ = E/0.3 adds 7e-4), but QDH3, at zero in the lattice and K1 0.0085 in the sheet; the preinjector's 27 quadrupoles within 5.1e-4; the RCS's main dipole at injection 286.98 A against the sheet's 287.03 A. The LTR's quadrupoles 07 to 19 differ as they should: they were rematched for one LTR setting without a BAR mode (ADR 0007's EIN decisions; the designers' two settings are back since 2026-12-22, ADR 0020).
 - The EIN machine folder: 669 circuits took 13 transfer functions; 66 supplies kept placeholders; only `devices/power.yaml` changed; `eicvibe check` reports the eight preinjector quadrupoles above.
+
+## Amended 2026-12-22: one corrector type for the RCS, the LTR and the RTE
+
+On 2026-12-22 the user asked for as few corrector types as possible. The lattice had six lengths of them outside the preinjector: the RCS's 0.3078 m, the RTE's 0.308 m, the LTR's 0.30436 and 0.11 m, the ITL's and ETL's 0.2 m, and the BAR's 0.222 m.
+
+**The RCS's corrector is the type.** It gives 13 mT m and is 308 mm of steel, 370 mm over its coils. That is the RTE's length, and its strength covers what each line asks:
+
+| Line | Asked | The corrector gives |
+|---|---|---|
+| RTE (`CORR`) | 0.2 mrad at 18 GeV: 12 mT m | 13 mT m |
+| LTR (`LTR_CORR`) | 2 mrad at 0.75 GeV: 5 mT m | 13 mT m, 5.2 mrad |
+
+One rule of the recipe gives its transfer function and ±15 A to all 209 (184, 13 and 12). The LTR's take its length (ADR 0020, `in_place`). The LTR's short one, ltr_cor13, stays a second type.
+
+**Its design is the one of February 2026: 13 mT m at 15 A** (340 turns a pole, 1.5 Ohm, 0.081 H). The `Magnets` sheet has it as a picture under "Corrector parameters updated in Feb 2026"; the reader had taken the block before it, of October 2025, with 25.205 A. The reader's `corrector` option may now give the numbers beside the heading: `{heading, field, current}`. The heading must be in the sheet. So the RCS's correctors have the kick they had at their limit, at 0.6 of the current, and a current saved before this gives 1.68 times its kick. The picture's 5173 ampere turns are 15.2 A in 340 turns, 1.4 % more than its 15 A.
+
+**The short corrector is kept, the user's decision of 2026-12-22.** ltr_cor13 (11 cm) stands in 22.2 cm, between ltr_bpm15 and ltr_qua14, where no other type fits. It was first taken out, then restored with a second type accepted. It keeps a placeholder transfer function and assumed limits: its row (`LTR_CORR12`) asks 2 mrad and gives 10 cm and no coil. At 11 cm, 5 mT m is 45 mT.
+
+What it is worth was studied. A linear model of the line corrected 2000 random sets of errors: quadrupoles off by 0.2 mm rms, BPMs by 0.15 mm, bends by 1e-3 in field and 0.5 mrad in roll, the beam starting 0.5 mm and 0.1 mrad off. Its transfer matrices are Xsuite's.
+
+| LTR | Orbit after correction, rms | Left at the septum's exit, x | y | Largest kick (95 %) |
+|---|---|---|---|---|
+| 13 and the short one | 0.22 / 0.20 mm | 94 um, 11 urad | 62 um, 7 urad | 4.0 mT m |
+| 13 of one type | 0.22 / 0.20 mm | 140 um, 20 urad | 77 um, 11 urad | 4.0 mT m |
+| 14 of one type, one after ltr_qua15 | 0.22 / 0.20 mm | 59 um, 3 urad | 49 um, 2 urad | 4.0 mT m |
+
+To set the beam's angle at the septum by 1 mrad, ltr_cor13 with ltr_cor14, 0.8 m apart, need up to 14 mT m. ltr_cor12 with ltr_cor14 need up to 6. A corrector after ltr_qua15 would do best, but its middle would be 37 cm from the RCS's axis, beside the RCS's own magnets: it needs their outlines first.
+
+**One place is tight: ltr_cor04.** With its coils (31 mm beyond the steel at each end) the corrector is 7 mm from ltr_bpm04, and it reaches ltr_qua05's effective length, beyond which that quadrupole's own coils stand. The others have at least 7 mm to a BPM and 17 mm to a magnet. If the outlines do not fit, ltr_cor04 can go before ltr_qua04, where 66 cm are free: the orbit past the BAR is corrected as well. Its use for the beam into the ITL was not looked at.
+
+**Not changed: the ITL's and ETL's 6 and the BAR's 8.** Between the quadrupoles beside icorr_1, ecorr_2 and ecorr_3 there are 319, 292 and 361 mm, less than the RCS's 370 mm. The BAR's have a skew quadrupole's winding too. The two could be one type, the BAR's (22 cm), if it fits in ecorr_2's 292 mm between the MIT Bates quadrupoles' coils, whose length is not in the databases.

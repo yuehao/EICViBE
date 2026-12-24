@@ -267,7 +267,8 @@ def _call(key: str, method: str, *args) -> Any:
     except _PASSED:
         raise
     except Exception as error:
-        raise RuntimeError(f"{session.engine} {method}: {error}") from None
+        said = str(error) or type(error).__name__  # some of the engines' errors have no words
+        raise RuntimeError(f"{session.engine} {method}: {said}") from None
 
 
 def _close_session(key: str) -> None:

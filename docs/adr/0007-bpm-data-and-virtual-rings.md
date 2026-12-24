@@ -54,7 +54,7 @@ run.update({(corrector, "MagneticMultipoleP.Kn0L"): 1e-5})  # between shots; log
 shots = run.history.turn_by_turn()                         # [bpm, shot] trajectories
 ```
 
-or `eicvibe-virtual route MACHINE --route direct --out runs/direct` (`--through ltr,rcs` for a route the machine does not name). `--mode MODE` starts either from an operating mode's settings (`settings/MODE.yaml`), and `--set` changes single values after it; the EIN's two routes need none, as one setting serves both (ADR 0006). Both print what the bunch is matched to; `eicvibe-web MACHINE --runs runs` shows every run under `runs/` in the Orbit tab, including runs started after the server.
+or `eicvibe-virtual route MACHINE --route direct --out runs/direct` (`--through ltr,rcs` for a route the machine does not name). `--mode MODE` starts either from an operating mode's settings (`settings/MODE.yaml`), and `--set` changes single values after it. Without `--mode` a route starts in its own mode, if `routes.yaml` gives it one, and says so; `--mode design` starts it with the lattice's own settings (2026-12-22, ADR 0005). Both print what the bunch is matched to; `eicvibe-web MACHINE --runs runs` shows every run under `runs/` in the Orbit tab, including runs started after the server.
 
 ## Validation (2026-10-08)
 

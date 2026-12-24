@@ -206,7 +206,8 @@ def view_facts(
         if reference is not None and reference.pc_ref:
             lines.append(f"Reference: {reference.species_ref}, momentum {reference.pc_ref / 1e9:.6g} GeV/c.")
     if optics is not None and optics.available:
-        line = f"Optics ({optics.engine}, {optics.fidelity} fidelity, design settings)"
+        settings = f"the settings of mode {optics.mode}" if optics.mode else "design settings"
+        line = f"Optics ({optics.engine}, {optics.fidelity} fidelity, {settings})"
         if optics.tune_x is not None:
             line += (
                 f": tunes {optics.tune_x:.4f} and {optics.tune_y:.4f}, chromaticities "

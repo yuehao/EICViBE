@@ -23,7 +23,7 @@ from eicvibe.domain.machine.ramps import RampProfile
 from eicvibe.engines.contracts import OpticsResult, OrbitResult, TrackResult, UnsupportedRequest
 from eicvibe.engines.convert import reference
 from eicvibe.store import Machine
-from eicvibe.store.machine import SETTINGS_DIR, read_index
+from eicvibe.store.machine import mode_names, read_index
 from eicvibe.virtual import BpmHistory, RingRun, ring_bpms
 
 _NAMES: dict[str, str] = {}
@@ -79,10 +79,11 @@ def machine_rows(machine: Machine) -> list[dict[str, Any]]:
 
 def _machine(m: Machine) -> tuple[str, Facts, Table]:
     rows = machine_rows(m)
-    modes = sorted(p.stem for p in (m.folder / SETTINGS_DIR).glob("*.yaml"))
+    modes = mode_names(m.folder)
     facts = [("folder", str(m.folder))]
     if m.routes:
-        facts.append(("routes", ", ".join(r.name for r in m.routes)))
+        named = [r.name + (f" (mode {r.mode})" if r.mode else "") for r in m.routes]
+        facts.append(("routes", ", ".join(named)))
     if modes:
         facts.append(("operating modes", ", ".join(modes)))
     facts.append(("devices", f"{len(m.registry.devices):,}, {len(m.registry.channels):,} channels"))

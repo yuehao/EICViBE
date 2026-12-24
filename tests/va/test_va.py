@@ -311,6 +311,40 @@ def test_the_notebook_client_writes_and_reads_the_log(server, people, ring):
         assert notebook.orbits(ring["id"])["bpms"]
 
 
+def test_a_token_is_revoked_by_its_owner_and_a_password_reset_revokes_them_all(server, people):
+    client, va, *_ = server
+    made = people["admin"].post("/api/v1/va/users", json={"name": "tom", "role": "physicist"}).json()
+    tom = as_user(server, "tom", made["password"])
+
+    def token(label, kind="api"):
+        issued = tom.post("/api/v1/va/me/tokens", json={"label": label, "kind": kind}).json()["token"]
+        return TestClient(client.app, headers={"Authorization": f"Bearer {issued}"})
+
+    def known(who) -> bool:
+        return who.get("/api/v1/va/me").json()["logged_in"]
+
+    lost, kept, agent = token("lost laptop"), token("orbit notebook"), token("assistant", "agent")
+    assert known(lost) and known(kept) and known(agent)
+    entries = {t["label"]: t["id"] for t in tom.get("/api/v1/va/me/tokens").json()}
+    path = f"/api/v1/va/me/tokens/{entries['lost laptop']}"
+    assert client.delete(path).status_code == 401
+    assert agent.delete(path).status_code == 403
+    assert people["ann"].delete(path).status_code == 404  # not ann's
+    assert known(lost)
+    assert tom.delete(path).status_code == 204 and not known(lost)
+    assert tom.delete(path).status_code == 404
+    assert known(kept)
+    # Changing one's own password keeps the notebooks' tokens; a reset by an administrator (someone else
+    # may know the password, and have made tokens with it) does not.
+    change = {"old": made["password"], "new": "a new long one"}
+    assert tom.post("/api/v1/va/me/password", json=change).status_code == 204
+    assert not known(tom) and known(kept) and known(agent)
+    assert people["admin"].post("/api/v1/va/users/tom/password").status_code == 200
+    assert not known(kept) and not known(agent) and va.store.tokens("tom") == []
+    actions = [a for a in people["admin"].get("/api/v1/va/actions").json() if a["action"] == "revoke token"]
+    assert [a["detail"]["label"] for a in actions] == ["lost laptop"]
+
+
 def test_the_console_manages_accounts_and_prints_the_log(server, capsys):
     from eicvibe.va.__main__ import main
 
@@ -319,5 +353,49 @@ def test_the_console_manages_accounts_and_prints_the_log(server, capsys):
     main(["add-user", state, "carl", "--role", "operator"])
     password = capsys.readouterr().out.strip()
     assert va.store.check_password("carl", password).role is Role.OPERATOR
+    main(["token", state, "carl", "--label", "shift notebook"])
+    token = capsys.readouterr().out.strip()
+    main(["tokens", state, "carl"])
+    listed = capsys.readouterr().out
+    assert "shift notebook" in listed and token not in listed
+    main(["revoke", state, "carl", listed.split()[0]])
+    assert capsys.readouterr().out == "revoked shift notebook\n" and va.store.resolve_token(token) is None
     main(["log", state, "--limit", "3"])
     assert "->" in capsys.readouterr().out
+
+
+def test_a_machine_runs_in_its_routes_mode_unless_another_is_chosen(tmp_path):
+    from eicvibe.api.demo import demo_lattice
+    from eicvibe.domain.machine import describe_machine
+    from eicvibe.store import Setting, write_machine, write_settings
+    from eicvibe.store.machine import write_routes
+    from eicvibe.va.store import Role
+
+    lattice, folder = demo_lattice(), tmp_path / "demo"
+    description = describe_machine(lattice, {"ring": None, "injection": None, "extraction": None})
+    write_machine(folder, lattice, description)
+    out = {"branches": ["injection", "ring", "extraction"], "mode": "hot"}
+    write_routes(folder, {"transfer": out, "fill": ["injection", "ring"]})
+    quad = lattice.placement("QF_1", branch="ring").id
+    write_settings(folder, "hot", [Setting(quad, "MagneticMultipoleP.Kn1", 0.41)], lattice, "one up")
+    va = VirtualAccelerator(load_source(folder), tmp_path / "state")
+    try:
+        va.first_admin()
+        admin = va.store.user("admin")
+        assert admin.role is Role.ADMIN
+        assert va.options()["own_modes"] == {"route:transfer": "hot"}
+
+        def made(target, kind="route", mode=None):
+            entry = va.create(admin, name="m", kind=kind, target=target, engine="xsuite", mode=mode)
+            quads = [r for r in va.settings(entry["id"]) if quad in r["occurrences"]]
+            return entry["mode"], quads[0]["original"]
+
+        mode, current = made("transfer")
+        assert mode == "hot" and made("transfer", mode="hot") == ("hot", current)
+        plain = made("transfer", mode="design")
+        assert plain[0] is None and plain[1] != current
+        assert made("fill") == plain and made("ring", kind="ring") == plain  # both routes pass the ring
+        with pytest.raises(ValueError, match="no operating mode cold"):
+            made("transfer", mode="cold")
+    finally:
+        va.close()

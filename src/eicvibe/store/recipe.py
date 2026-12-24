@@ -4,8 +4,8 @@
 
     import.yaml   the design files and the branch each makes; how the branches join (forks, septa);
                   corrections to the files and the hardware they leave out (on element definitions);
-                  the beams delivered at branch starts and the rings' ramps; how the naming and device
-                  files start; how the design is matched
+                  the beams delivered at branch starts, the rings' ramps and the operating modes the
+                  designers give; how the naming and device files start; how the design is matched
 
 People write and edit it; ``eicvibe import FOLDER`` (:mod:`eicvibe.importers.machine`) follows it. It
 is the one place a machine's description lives outside its other machine files: the package holds no
@@ -163,12 +163,49 @@ class Preinjector(_Model):
     )
 
 
+class InPlace(_Model):
+    """Magnets the machine has in another length than its design files, about their middles, or not at
+    all. Nothing else moves: the drifts beside them take the difference."""
+
+    elements: str = Field(description="Element definitions, by name or pattern")
+    length: PositiveFloat | None = Field(None, description="m")
+    remove: bool = False
+
+    @model_validator(mode="after")
+    def _one_change(self):
+        if (self.length is not None) == self.remove:
+            raise ValueError("in_place gives a length, or remove: true")
+        return self
+
+
 class BeamSource(_Model):
     """A beam delivered at a branch's start, from a PARMELA distribution."""
 
     parmela: str
     charge: PositiveFloat
+    optics: Literal["own", "branch"] = Field(
+        "own",
+        description="own: the particles as the code left them; branch: carried to the branch's initial "
+        "optics (a design that starts from another beam than the one there is)",
+    )
     note: str = ""
+
+
+class ModeStrengths(_Model):
+    """Magnets of a branch at the strengths another design file of the same line gives them."""
+
+    branch: str
+    names: str = Field(description="The magnets, by name in the branch or a pattern; the file's own names")
+    file: str = Field(description="The MAD-X file, relative to the recipe's designs folder")
+    bmad: str | None = Field(None, description="The Bmad design the MAD-X file is staged from")
+
+
+class ModeSource(_Model):
+    """An operating mode's settings (settings/<mode>.yaml) from design files: the strengths of a line its
+    designers set in another way than in the branch's own file."""
+
+    description: str = ""
+    strengths: tuple[ModeStrengths, ...] = Field(min_length=1)
 
 
 class RampSource(_Model):
@@ -178,6 +215,9 @@ class RampSource(_Model):
     workbook: str
     energy_sheet: str
     rf_sheet: str
+    rf_by: Literal["time", "energy"] = Field(
+        "time", description="Read the RF sheet by its times, or by its energies where it is another ramp's"
+    )
 
 
 class SharedSpec(_Model):
@@ -212,19 +252,22 @@ Optic = Literal["beta_x", "alpha_x", "beta_y", "alpha_y", "eta_x", "etap_x"]
 class MatchTarget(_Model):
     """What a stretch must end with: another stretch's optics at a point (beta, alpha, the horizontal
     dispersion and its slope), the periodic optics of the ring its route enters next, where it lands
-    (``periodic``: which of them), or the optics it ended with before its step changed the lattice
-    (``unchanged``: which of them)."""
+    (``periodic``: which of them), the optics it ended with before its step changed the lattice
+    (``unchanged``: which of them), or given ones (``optics``: an interface other lines are matched to)."""
 
     stretch: str | None = None
     at: str | None = None
     periodic: tuple[Optic, ...] | None = None
     unchanged: tuple[Optic, ...] | None = None
+    optics: dict[Optic, float] | None = Field(None, min_length=1)
 
     @model_validator(mode="after")
     def _one_kind(self):
-        kinds = (self.stretch is not None, self.periodic is not None, self.unchanged is not None)
+        kinds = [k is not None for k in (self.stretch, self.periodic, self.unchanged, self.optics)]
         if sum(kinds) != 1 or (self.stretch is None) != (self.at is None):
-            raise ValueError("a target is {stretch, at}, {periodic: [...]} or {unchanged: [...]}")
+            raise ValueError(
+                "a target is {stretch, at}, {periodic: [...]}, {unchanged: [...]} or {optics: {...}}"
+            )
         return self
 
 
@@ -366,8 +409,10 @@ class Recipe(_Model):
     preinjector: Preinjector | None = None
     connections: tuple[Connection, ...] = ()
     elements: dict[str, dict[str, Any]] = Field(default_factory=dict)
+    in_place: tuple[InPlace, ...] = ()
     beams: dict[str, BeamSource] = Field(default_factory=dict)
     ramps: dict[str, RampSource] = Field(default_factory=dict)
+    modes: dict[str, ModeSource] = Field(default_factory=dict)
     devices: Devices = Field(default_factory=Devices)
     match: Matching | None = None
     magnets: Magnets | None = None

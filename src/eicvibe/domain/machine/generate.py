@@ -63,6 +63,7 @@ from .description import (
 )
 from .naming import NamingArea, NamingScheme
 from .power import CircuitMagnet, PolynomialTransfer, design_value, is_field, rigidity, rigidity_at
+from .ramps import RampProfile, ramp_cavities, ramp_voltage
 from .registry import MachineRegistry
 
 #: Placeholder field per ampere: T/m for a quadrupole, T/m^2 for a sextupole, T/m^3 for an octupole.
@@ -124,6 +125,7 @@ def describe_machine(
     series: Mapping[str, Iterable[ElementKind]] | None = None,
     shared: Mapping[str, SharedMagnet] | None = None,
     names: Mapping[str, str] | None = None,
+    ramps: Iterable[RampProfile] = (),
 ) -> MachineDescription:
     """Naming rules and devices of the given branches (all by default), by the rules above.
 
@@ -132,7 +134,8 @@ def describe_machine(
     names to the magnet kinds wired there in strings. ``shared`` maps shared
     component names to how their one magnet is named and powered. ``names``
     gives elements EIC names of their own, by occurrence id, in place of the
-    rules' (names a designer gave).
+    rules' (names a designer gave). ``ramps`` are the rings' ramps, whose RF
+    the cavities' voltage settings then cover.
     """
     if branches is None:
         branches = [b.name for b in lattice.branches]
@@ -158,9 +161,13 @@ def describe_machine(
     bpms: list[Bpm] = []
     rf: list[RfStation] = []
     tunes: list[TuneMonitor] = []
+    ramped: dict[str, float] = {}  # V, the most a ramp asks of a cavity, by occurrence
+    for ramp in ramps:
+        for cavity in ramp_cavities(ramp, lattice):
+            ramped[cavity.id] = max(ramped.get(cavity.id, 0.0), ramp_voltage(ramp, lattice)[0])
     for name in branches:
         layout = lattice.layout(name)
-        _describe_branch(lattice, layout, kinds.get(layout.id, frozenset()), supplies, bpms, rf)
+        _describe_branch(lattice, layout, kinds.get(layout.id, frozenset()), supplies, bpms, rf, ramped)
         if layout.periodic:
             tunes.append(TuneMonitor(branch=layout.id))
     for name, magnet in shared.items():
@@ -266,7 +273,9 @@ def _strings(placements: list) -> list[list]:
     return [members for _, members in groups if len(members) > 1]
 
 
-def _describe_branch(lattice, layout, series: frozenset, supplies: list, bpms: list, rf: list) -> None:
+def _describe_branch(
+    lattice, layout, series: frozenset, supplies: list, bpms: list, rf: list, ramped: Mapping[str, float]
+) -> None:
     rigidity(lattice, layout.id)  # a branch needs its reference; a line's cavities change it (ADR 0023)
 
     def rho(placement) -> float:
@@ -299,6 +308,7 @@ def _describe_branch(lattice, layout, series: frozenset, supplies: list, bpms: l
             bpms.append(Bpm(occurrence=placement.id))
         elif kind is ElementKind.RFCAVITY:
             voltage = placement.element.RFP.voltage if placement.element.RFP else 0.0
+            voltage = max(voltage, ramped.get(placement.id, 0.0))
             top = _round_up(max(2.0 * voltage / 1e6, 1.0))
             rf.append(RfStation(occurrence=placement.id, voltage=(0.0, top)))
 

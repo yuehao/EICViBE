@@ -52,7 +52,7 @@ Found in the files, for the designer:
 - The settings sheet gives the S-band amplitude as 18.042, and the README says it was raised. The deck's TRWAVE is still 17.8 MV/m. The lattice takes the deck's.
 - The gun survey puts its valve and Faraday cup at s 277.1 cm, but at the coordinates of its end (291.84 cm). Its requirement sheet still gives the gun line's solenoid as 173 G.
 - The spin survey's requirement sheet gives the kicker's beam a 3.8 MeV kinetic energy. The spin line still takes the gun's reference field (above).
-- There is no rr18 beam at the LTR yet: the machine delivers rr6's (`legacy/rr_6_afterlinac_wk_jun13_1p7nC.dat`).
+- There is no rr18 beam at the LTR yet: the machine delivers rr6's (`legacy/rr_6_afterlinac_wk_jun13_1p7nC.dat`), since 2026-12-22 carried to the optics the LTR's design starts from (ADR 0020, amended).
 - The magnet table of the parameter database (July 2025) is rr6's. Its rows serve as types (ADR 0014; the recipe's rules). Under that table's 150 A supplies, rr18's first triplet quadrupole needs 151.2 A.
 
 ## Sources
